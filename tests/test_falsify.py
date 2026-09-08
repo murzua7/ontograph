@@ -42,6 +42,7 @@ def _rel(src, tgt, *, sign="+", lag="within_step", edge_class="mechanism"):
     return Relation(
         source=src, target=tgt, relation_type="feeds_into",
         sign=sign, lag=lag, edge_class=edge_class,
+        metadata={"simulator": {"timing_kind": "first_response" if lag.startswith("Q+") else lag}},
     )
 
 
@@ -57,6 +58,16 @@ class _DictAdapter:
 
     def edge_lag(self, source, target):
         return self._lags.get((source, target), "unknown")
+
+    def edge_observation(self, source, target, *, context):
+        from tests.test_observation_contract import observation
+        sign = self.edge_sign(source, target)
+        if sign == "unknown":
+            return {"status": "missing", "probe_ran": False}
+        lag = self._lags.get((source, target), "within_step")
+        return observation({"+": 1.0, "-": -1.0, "0": 0.0}[sign],
+                           timing={"lag": lag, "kind": "first_response" if lag.startswith("Q+") else lag,
+                                   "basis": "Manufactured timing fixture"})
 
 
 # ── 1. Core bucketing ───────────────────────────────────────────────────
@@ -94,7 +105,7 @@ class TestFalsifyBuckets:
         assert report.flipped == []
         assert len(report.unknown) == 1
 
-    def test_kg_sign_unknown_is_skipped(self):
+    def test_kg_sign_unknown_remains_explicit(self):
         """Nothing to falsify if the KG itself is silent."""
         from ontograph.falsify import falsify
         kg = _kg([_rel("a", "b", sign="unknown")])
@@ -102,7 +113,7 @@ class TestFalsifyBuckets:
         report = falsify(kg, adapter)
         assert report.confirmed == []
         assert report.flipped == []
-        assert report.unknown == []
+        assert report.unknown[0]["reason"] == "unresolved_prediction"
 
     def test_ambiguous_sign_is_not_flipped(self):
         """`±` matches-nothing — never contradicts the simulator."""
@@ -165,16 +176,16 @@ class TestMixedReport:
 # ── 4. Lag reporting ────────────────────────────────────────────────────
 
 class TestLagReport:
-    def test_adapter_lag_recorded_on_confirmed_entries(self):
+    def test_adapter_lag_mismatch_is_not_confirmed(self):
         from ontograph.falsify import falsify
-        kg = _kg([_rel("a", "b", sign="+", lag="within_step")])
+        kg = _kg([_rel("a", "b", sign="+", lag="Q+1")])
         adapter = _DictAdapter(
             signs={("a", "b"): "+"},
             lags={("a", "b"): "Q+2"},
         )
         report = falsify(kg, adapter)
-        entry = report.confirmed[0]
-        assert entry["kg_lag"] == "within_step"
+        entry = report.flipped[0]
+        assert entry["kg_lag"] == "Q+1"
         assert entry["sim_lag"] == "Q+2"
 
 

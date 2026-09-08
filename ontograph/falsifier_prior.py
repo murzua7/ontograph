@@ -21,8 +21,9 @@ anchored disambiguation only — no passage, no re-prompt.
 from __future__ import annotations
 
 from typing import Any
+import math
 
-from ontograph.falsify import FalsifyReport
+from ontograph.falsify import FalsifyReport, assess_observation
 from ontograph.llm_client import LLMClient
 from ontograph.models import KnowledgeGraph, Relation
 
@@ -86,12 +87,13 @@ def _find_relation(
     source: str,
     target: str,
     relation_type: str,
+    conditions: list[str],
 ) -> Relation | None:
-    for r in kg.relations:
-        if (r.source == source and r.target == target
-                and r.relation_type == relation_type):
-            return r
-    return None
+    matches = [r for r in kg.relations
+               if r.source == source and r.target == target
+               and r.relation_type == relation_type
+               and r.conditional_on == conditions]
+    return matches[0] if len(matches) == 1 else None
 
 
 def apply_falsifier_prior(
@@ -120,6 +122,8 @@ def apply_falsifier_prior(
     skipped: list[dict[str, Any]] = []
     n_candidates = 0
     n_defended = 0
+    if not math.isfinite(min_confidence) or not 0 <= min_confidence <= 1:
+        raise ValueError("min_confidence must be finite and between zero and one")
 
     for entry in report.flipped:
         source = entry["source"]
@@ -128,7 +132,23 @@ def apply_falsifier_prior(
         sim_sign = entry["sim_sign"]
         sim_lag = entry.get("sim_lag", "unknown")
 
-        r = _find_relation(kg, source, target, rel_type)
+        observation = entry.get("observation") or {}
+        reason = None
+        if report.schema_version != 2:
+            reason = "legacy_unverified"
+        elif entry.get("sign_status") != "flipped":
+            reason = "not_sign_contradiction"
+        elif (not isinstance(observation, dict) or observation.get("status") != "measured"
+              or observation.get("probe_ran") is not True
+              or not isinstance(observation.get("provenance"), dict)
+              or not observation["provenance"].get("evidence")):
+            reason = "unverified_observation"
+        if reason:
+            skipped.append({"source": source, "target": target,
+                            "relation_type": rel_type, "reason": reason})
+            continue
+
+        r = _find_relation(kg, source, target, rel_type, entry.get("conditional_on", []))
         if r is None:
             skipped.append({
                 "source": source, "target": target,
@@ -136,6 +156,25 @@ def apply_falsifier_prior(
                 "reason": "not_in_kg",
             })
             continue
+
+        if not r.provenance or not (r.provenance[0].passage or "").strip():
+            skipped.append({"source": source, "target": target,
+                            "relation_type": rel_type, "reason": "no_provenance"})
+            continue
+        if (r.sign != entry.get("kg_sign") or r.lag != entry.get("kg_lag")
+                or r.metadata != entry.get("prediction_metadata", {})
+                or [p.passage for p in r.provenance] != entry.get("prediction_passages")):
+            skipped.append({"source": source, "target": target,
+                            "relation_type": rel_type, "reason": "stale_prediction"})
+            continue
+        assessment = assess_observation(r, observation)
+        if (assessment["sign_status"] != "flipped"
+                or assessment["sim_sign"] != sim_sign):
+            skipped.append({"source": source, "target": target,
+                            "relation_type": rel_type, "reason": "unverified_observation"})
+            continue
+        sim_lag = (assessment["sim_lag"] if assessment["timing_status"] in ("agrees", "flipped")
+                   else "unknown")
 
         passage = ""
         if r.provenance:
@@ -177,7 +216,7 @@ def apply_falsifier_prior(
         except (TypeError, ValueError):
             conf = 0.0
 
-        if new_sign == "unknown" or conf < min_confidence:
+        if new_sign == "unknown" or not math.isfinite(conf) or not 0 <= conf <= 1 or conf < min_confidence:
             skipped.append({
                 "source": source, "target": target,
                 "relation_type": rel_type,
@@ -191,18 +230,27 @@ def apply_falsifier_prior(
             n_defended += 1
             continue
 
-        r.sign = new_sign
-        updates.append({
+        rationale = payload.get("rationale", "")
+        if not isinstance(rationale, str):
+            skipped.append({"source": source, "target": target,
+                            "relation_type": rel_type, "reason": "malformed_response"})
+            continue
+        update = {
             "source": source, "target": target,
             "relation_type": rel_type,
             "original_sign": original_sign,
             "sim_sign": sim_sign,
             "new_sign": new_sign,
             "confidence": conf,
-            "rationale": (payload.get("rationale") or "")[:200],
-        })
+            "rationale": rationale[:200],
+            "observation_provenance": observation["provenance"],
+        }
+        r.sign = new_sign
+        updates.append(update)
 
     return {
+        "source_report_version": report.schema_version,
+        "source_report_provenance": report.provenance,
         "n_candidates": n_candidates,
         "n_updated": len(updates),
         "n_defended": n_defended,

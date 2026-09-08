@@ -55,12 +55,90 @@ def _kg_with(relations):
 
 
 def _flipped_entry(source, target, kg_sign, sim_sign):
+    from tests.test_observation_contract import observation
     return {
         "source": source, "target": target,
         "relation_type": "r", "edge_class": "mechanism",
         "kg_sign": kg_sign, "sim_sign": sim_sign,
         "kg_lag": "within_step", "sim_lag": "within_step",
+        "sign_status": "flipped", "outcome": "flipped",
+        "prediction_passages": ["A causes B."],
+        "observation": observation({"+": 1.0, "-": -1.0, "0": 0.0}[sim_sign]),
     }
+
+
+@pytest.mark.parametrize("version,sign_status,reason", [
+    (1, "flipped", "legacy_unverified"),
+    (2, "agrees", "not_sign_contradiction"),
+    (2, "unknown", "not_sign_contradiction"),
+])
+def test_only_current_measured_sign_contradictions_select_passages(version, sign_status, reason):
+    kg = _kg_with([_rel("A", "B", "+")])
+    entry = _flipped_entry("A", "B", "+", "-")
+    entry["sign_status"] = sign_status
+    report = FalsifyReport(flipped=[entry], schema_version=version)
+    client = _FakeClient([{"sign": "-", "confidence": 0.9}])
+    result = apply_falsifier_prior(kg, report, client)
+    assert not client.calls
+    assert result["skipped"][0]["reason"] == reason
+    assert kg.relations[0].sign == "+"
+
+
+@pytest.mark.parametrize("changes", [{"value": None}, {"value": float("nan")},
+                                    {"applicable": False}, {"value": 1.0},
+                                    {"conditions": ["different condition"]}])
+def test_loaded_report_is_reassessed_before_reprompt(changes):
+    kg = _kg_with([_rel("A", "B", "+")])
+    entry = _flipped_entry("A", "B", "+", "-")
+    entry["observation"].update(changes)
+    report = FalsifyReport.from_json({"schema_version": 2, "flipped": [entry]})
+    client = _FakeClient([{"sign": "-", "confidence": 0.9}])
+    result = apply_falsifier_prior(kg, report, client)
+    assert not client.calls
+    assert result["skipped"][0]["reason"] == "unverified_observation"
+
+
+def test_report_cannot_revise_a_changed_graph_prediction():
+    kg = _kg_with([_rel("A", "B", "-")])
+    report = FalsifyReport(flipped=[_flipped_entry("A", "B", "+", "-")])
+    client = _FakeClient([{"sign": "+", "confidence": 0.9}])
+    result = apply_falsifier_prior(kg, report, client)
+    assert not client.calls
+    assert result["skipped"][0]["reason"] == "stale_prediction"
+
+
+def test_prompt_uses_reassessed_timing_not_loaded_label():
+    kg = _kg_with([_rel("A", "B", "+")])
+    entry = _flipped_entry("A", "B", "+", "-")
+    entry["sim_lag"] = "Q+999"
+    client = _FakeClient([{"sign": "-", "confidence": 0.9}])
+    apply_falsifier_prior(kg, FalsifyReport(flipped=[entry]), client)
+    assert "Q+999" not in client.calls[0][1]["content"]
+    assert "lag: unknown" in client.calls[0][1]["content"]
+
+
+def test_malformed_rationale_cannot_partially_mutate_graph():
+    kg = _kg_with([_rel("A", "B", "+")])
+    client = _FakeClient([{"sign": "-", "confidence": 0.9, "rationale": 123}])
+    result = apply_falsifier_prior(kg, FalsifyReport(flipped=[_flipped_entry("A", "B", "+", "-")]), client)
+    assert result["n_updated"] == 0
+    assert kg.relations[0].sign == "+"
+
+
+@pytest.mark.parametrize("confidence", [float("nan"), float("inf"), -0.1, 1.1])
+def test_invalid_client_confidence_never_changes_sign(confidence):
+    kg = _kg_with([_rel("A", "B", "+")])
+    report = FalsifyReport(flipped=[_flipped_entry("A", "B", "+", "-")])
+    client = _FakeClient([{"sign": "-", "confidence": confidence}])
+    result = apply_falsifier_prior(kg, report, client)
+    assert result["n_updated"] == 0
+    assert kg.relations[0].sign == "+"
+
+
+@pytest.mark.parametrize("minimum", [float("nan"), float("inf"), -0.1, 1.1])
+def test_invalid_minimum_confidence_is_rejected(minimum):
+    with pytest.raises(ValueError, match="min_confidence"):
+        apply_falsifier_prior(KnowledgeGraph(), FalsifyReport(), _FakeClient([]), min_confidence=minimum)
 
 
 class TestBuildPriorReprompt:

@@ -31,6 +31,7 @@ def _rel(src, tgt, *, sign="+", edge_class="mechanism"):
     return Relation(
         source=src, target=tgt, relation_type="feeds_into",
         sign=sign, lag="within_step", edge_class=edge_class,
+        metadata={"simulator": {"timing_kind": "within_step"}},
     )
 
 
@@ -46,6 +47,15 @@ def _install_stub_adapter_module(monkeypatch, *, signs):
 
         def edge_lag(self, source, target):
             return "within_step"
+
+        def edge_observation(self, source, target, *, context):
+            from tests.test_observation_contract import observation
+            sign = self.edge_sign(source, target)
+            if sign == "unknown":
+                return {"status": "missing", "probe_ran": False}
+            return observation({"+": 1.0, "-": -1.0}[sign],
+                               timing={"lag": "within_step", "kind": "within_step",
+                                       "basis": "Manufactured fixture"})
 
     module = types.ModuleType("tests._stub_adapter")
     module.StubAdapter = StubAdapter
@@ -82,6 +92,8 @@ class TestCmdFalsify:
         assert len(payload["confirmed"]) == 1
         assert len(payload["flipped"]) == 1
         assert payload["examined"] == 2
+        assert payload["schema_version"] == 2
+        assert payload["outcome_counts"] == {"agrees": 1, "flipped": 1, "no_response": 0, "unknown": 0}
 
     def test_invalid_simulator_spec_rc_nonzero(self, tmp_path):
         from ontograph.cli import cmd_falsify
