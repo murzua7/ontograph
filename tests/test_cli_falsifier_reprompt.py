@@ -31,8 +31,10 @@ def _kg_with_flipped(tmp_path):
 
 
 def _falsify_report(tmp_path):
+    from tests.test_observation_contract import observation
     """One flipped edge (A→B) and one confirmed (C→D)."""
     payload = {
+        "schema_version": 2,
         "confirmed": [{
             "source": "C", "target": "D", "relation_type": "r",
             "edge_class": "mechanism",
@@ -40,6 +42,9 @@ def _falsify_report(tmp_path):
             "kg_lag": "within_step", "sim_lag": "within_step",
         }],
         "flipped": [{
+            "sign_status": "flipped", "outcome": "flipped",
+            "observation": observation(-1.0),
+            "prediction_passages": ["A unambiguously depresses B."],
             "source": "A", "target": "B", "relation_type": "r",
             "edge_class": "mechanism",
             "kg_sign": "+", "sim_sign": "-",
@@ -67,6 +72,19 @@ def _args(kg_path, report_path, **overrides):
 
 
 class TestCmdFalsifierReprompt:
+    def test_legacy_report_is_read_without_using_it_as_evidence(self, tmp_path, monkeypatch):
+        kg_p = _kg_with_flipped(tmp_path)
+        rep_p = _falsify_report(tmp_path)
+        payload = json.loads(rep_p.read_text())
+        payload.pop("schema_version")
+        rep_p.write_text(json.dumps(payload))
+        rc = cli.cmd_falsifier_reprompt(_args(kg_p, rep_p))
+        assert rc == 0
+        out = json.loads(kg_p.with_suffix(".falsifier_reprompt_report.json").read_text())
+        assert out["source_report_version"] == 1
+        assert out["n_candidates"] == 0
+        assert out["skipped"][0]["reason"] == "legacy_unverified"
+
     def test_returns_zero_and_updates_flipped_edge(self, tmp_path, monkeypatch):
         kg_p = _kg_with_flipped(tmp_path)
         rep_p = _falsify_report(tmp_path)

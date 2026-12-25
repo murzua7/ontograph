@@ -1035,22 +1035,20 @@ def cmd_falsifier_reprompt(args) -> int:
         return 1
 
     try:
-        falsify_report = FalsifyReport(
-            confirmed=list(raw.get("confirmed", [])),
-            flipped=list(raw.get("flipped", [])),
-            unknown=list(raw.get("unknown", [])),
-            total=int(raw.get("total", 0)),
-            examined=int(raw.get("examined", 0)),
-        )
+        falsify_report = FalsifyReport.from_json(raw)
     except (TypeError, ValueError) as exc:
         console.print(f"[red]malformed falsify report: {exc}[/red]")
         return 1
 
     client = _make_llm_client(args)
-    out = apply_falsifier_prior(
-        kg, falsify_report, client,
-        min_confidence=float(args.min_confidence),
-    )
+    try:
+        out = apply_falsifier_prior(
+            kg, falsify_report, client,
+            min_confidence=float(args.min_confidence),
+        )
+    except ValueError as exc:
+        console.print(f"[red]invalid re-prompt contract: {exc}[/red]")
+        return 1
 
     out_kg_path = (
         Path(args.output) if getattr(args, "output", None)
@@ -1180,9 +1178,10 @@ def cmd_falsify(args) -> int:
     table = Table(title="Falsify Buckets")
     table.add_column("Bucket")
     table.add_column("Count", justify="right")
-    table.add_row("confirmed", str(len(report.confirmed)))
-    table.add_row("flipped",   str(len(report.flipped)))
-    table.add_row("unknown",   str(len(report.unknown)))
+    for outcome, count in report.outcome_counts.items():
+        table.add_row(outcome, str(count))
+    for reason, count in report.reason_counts.items():
+        table.add_row(f"reason: {reason}", str(count))
     table.add_row("examined",  str(report.examined))
     table.add_row("total",     str(report.total))
     console.print(table)
