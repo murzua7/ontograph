@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import networkx as nx
 
 from ontograph.graph import OntologyGraph
 from ontograph.models import KnowledgeGraph
+
+_MERMAID_RESERVED = frozenset({
+    "end", "subgraph", "graph", "flowchart", "class",
+    "classdef", "style", "linkstyle", "click", "default",
+})
 
 
 def export_induced_schema(
@@ -63,25 +69,125 @@ def export_json(graph: OntologyGraph, path: str | Path) -> None:
     Path(path).write_text(kg.to_json(), encoding="utf-8")
 
 
+def _graphml_safe_value(value):
+    """Convert an arbitrary attribute value into a GraphML-safe scalar."""
+    if value is None:
+        return None
+    if isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, (list, tuple, set)):
+        seq = list(value)
+        if all(isinstance(item, (str, int, float, bool)) for item in seq):
+            return json.dumps(seq, ensure_ascii=False)
+        return json.dumps([str(item) for item in seq], ensure_ascii=False)
+    if isinstance(value, dict):
+        return json.dumps(value, ensure_ascii=False, default=str)
+    return str(value)
+
+
 def export_graphml(graph: OntologyGraph, path: str | Path) -> None:
-    """Export as GraphML (compatible with Gephi, yEd, Cytoscape desktop)."""
-    nx.write_graphml(graph.g, str(path))
+    """Export as GraphML (compatible with Gephi, yEd, Cytoscape desktop).
+
+    NetworkX's GraphML writer rejects list attributes (observations, aliases)
+    and custom objects (`_relation`), as well as `None` values. Build a
+    sanitized shallow copy with scalar attributes before writing.
+    """
+    safe_g = nx.MultiDiGraph()
+
+    for name, data in graph.g.nodes(data=True):
+        safe_attrs: dict[str, str | int | float | bool] = {}
+        for k, v in data.items():
+            safe_v = _graphml_safe_value(v)
+            if safe_v is not None:
+                safe_attrs[k] = safe_v
+        safe_g.add_node(name, **safe_attrs)
+
+    for u, v, data in graph.g.edges(data=True):
+        safe_attrs = {}
+        rel = data.get("_relation")
+        for k, val in data.items():
+            if k == "_relation":
+                continue
+            safe_v = _graphml_safe_value(val)
+            if safe_v is not None:
+                safe_attrs[k] = safe_v
+        if rel is not None:
+            for field_name in ("sign", "lag", "form", "edge_class", "confidence"):
+                fval = getattr(rel, field_name, None)
+                safe_v = _graphml_safe_value(fval)
+                if safe_v is not None:
+                    safe_attrs[field_name] = safe_v
+        safe_g.add_edge(u, v, **safe_attrs)
+
+    nx.write_graphml(safe_g, str(path))
+
+
+def _mermaid_node_ids(names: list[str]) -> dict[str, str]:
+    """Map arbitrary entity names to collision-free Mermaid-safe identifiers."""
+    used: set[str] = set()
+    mapping: dict[str, str] = {}
+    for name in names:
+        base = re.sub(r"[^0-9A-Za-z_]", "_", name)
+        if not base or base[0].isdigit():
+            base = f"n_{base}"
+        if base.lower() in _MERMAID_RESERVED:
+            base = f"node_{base}"
+        candidate = base
+        suffix = 2
+        while candidate in used:
+            candidate = f"{base}_{suffix}"
+            suffix += 1
+        used.add(candidate)
+        mapping[name] = candidate
+    return mapping
+
+
+def _mermaid_label(text: str) -> str:
+    """Escape text for inside a Mermaid double-quoted node label."""
+    return (
+        str(text)
+        .replace("&", "&amp;")
+        .replace('"', "&quot;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\r", " ")
+        .replace("\n", " ")
+    )
+
+
+def _mermaid_edge_label(text: str) -> str:
+    """Escape text for inside a Mermaid pipe-delimited edge label."""
+    return (
+        str(text)
+        .replace("|", "&#124;")
+        .replace('"', "&quot;")
+        .replace("\r", " ")
+        .replace("\n", " ")
+    )
 
 
 def export_mermaid(graph: OntologyGraph) -> str:
     """Export as Mermaid diagram text."""
     lines = ["graph LR"]
+    all_names = list(dict.fromkeys(
+        list(graph.g.nodes())
+        + [u for u, _, _ in graph.g.edges(data=True)]
+        + [v for _, v, _ in graph.g.edges(data=True)]
+    ))
+    id_map = _mermaid_node_ids(all_names)
+
     # Node definitions with type labels
     for name, data in graph.g.nodes(data=True):
-        etype = data.get("entity_type", "concept")
-        safe = name.replace(" ", "_").replace('"', "'")
-        lines.append(f'    {safe}["{name}<br/><i>{etype}</i>"]')
+        etype = _mermaid_label(data.get("entity_type", "concept"))
+        safe = id_map[name]
+        safe_name = _mermaid_label(name)
+        lines.append(f'    {safe}["{safe_name}<br/><i>{etype}</i>"]')
 
     # Edge definitions
     for u, v, data in graph.g.edges(data=True):
-        rtype = data.get("relation_type", "relates_to")
-        safe_u = u.replace(" ", "_").replace('"', "'")
-        safe_v = v.replace(" ", "_").replace('"', "'")
+        rtype = _mermaid_edge_label(data.get("relation_type", "relates_to"))
+        safe_u = id_map[u]
+        safe_v = id_map[v]
         lines.append(f'    {safe_u} -->|{rtype}| {safe_v}')
 
     return "\n".join(lines)
@@ -136,38 +242,69 @@ def export_obsidian_canvas(graph: OntologyGraph) -> str:
 
 
 def export_jsonld(graph: OntologyGraph) -> str:
-    """Export as JSON-LD (linked data format)."""
+    """Export as JSON-LD 1.1 (linked data format)."""
+    vocab = "https://ontograph.dev/vocab#"
     context = {
         "@context": {
-            "ontograph": "https://github.com/murzua7/ontograph/schema#",
+            "@vocab": vocab,
+            "ontograph": vocab,
+            "entities": {"@id": "ontograph:hasEntity", "@container": "@set"},
+            "relations": {"@id": "ontograph:hasRelation", "@container": "@set"},
             "name": "ontograph:name",
             "type": "ontograph:entityType",
-            "source": "ontograph:source",
-            "target": "ontograph:target",
+            "observations": "ontograph:observation",
+            "source": {"@id": "ontograph:source", "@type": "@id"},
+            "target": {"@id": "ontograph:target", "@type": "@id"},
+            "sourceName": "ontograph:sourceName",
+            "targetName": "ontograph:targetName",
             "relationType": "ontograph:relationType",
+            "sign": "ontograph:sign",
+            "lag": "ontograph:lag",
+            "edgeClass": "ontograph:edgeClass",
         }
+    }
+
+    name_to_iri = {
+        name: f"ontograph:entity/{entity.id}"
+        for name, entity in graph._entities.items()
     }
 
     entities = []
     for name, entity in graph._entities.items():
         entities.append({
-            "@id": f"ontograph:entity/{entity.id}",
+            "@id": name_to_iri[name],
+            "@type": "ontograph:Entity",
             "name": name,
             "type": entity.entity_type,
-            "observations": entity.observations,
+            "observations": list(entity.observations),
         })
 
     relations = []
-    for u, v, data in graph.g.edges(data=True):
-        relations.append({
-            "source": u,
-            "target": v,
+    for idx, (u, v, data) in enumerate(graph.g.edges(data=True)):
+        rel = data.get("_relation")
+        rec: dict = {
+            "@id": f"ontograph:relation/{idx}",
+            "@type": "ontograph:Relation",
+            "source": name_to_iri.get(u, f"ontograph:entity/{u}"),
+            "target": name_to_iri.get(v, f"ontograph:entity/{v}"),
+            "sourceName": u,
+            "targetName": v,
             "relationType": data.get("relation_type", "relates_to"),
-        })
+        }
+        if rel is not None:
+            if getattr(rel, "sign", None):
+                rec["sign"] = rel.sign
+            if getattr(rel, "lag", None):
+                rec["lag"] = rel.lag
+            if getattr(rel, "edge_class", None):
+                rec["edgeClass"] = rel.edge_class
+        relations.append(rec)
 
     doc = {
         **context,
+        "@id": "ontograph:graph",
+        "@type": "ontograph:KnowledgeGraph",
         "entities": entities,
         "relations": relations,
     }
-    return json.dumps(doc, indent=2)
+    return json.dumps(doc, indent=2, ensure_ascii=False)

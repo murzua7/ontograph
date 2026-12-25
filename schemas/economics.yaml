@@ -68,7 +68,7 @@ relation_types:
     range: [agent, mechanism, market, state_variable]
   constrains:
     description: "Source limits or bounds target"
-    domain: [constraint, parameter, regulatory]
+    domain: [constraint, parameter]
     range: [agent, mechanism, state_variable]
   propagates_losses_to:
     description: "Financial contagion channel"
@@ -82,7 +82,7 @@ relation_types:
   measures:
     description: "Variable measures or proxies for a concept"
     domain: [state_variable]
-    range: [mechanism, theory, concept]
+    range: [mechanism, theory]
   implements:
     description: >
       Agent or mechanism implements a theory; or a constraint of subtype
@@ -132,7 +132,7 @@ relation_types:
       paper's causal claim was earned, not what the economy does.
     domain: [identification_strategy]
     range: [shock, mechanism, parameter, state_variable]
-    default_edge_class: "evidence"
+    default_edge_class: "structural"
 
 extraction_hints:
   entity_signals:

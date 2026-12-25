@@ -61,14 +61,35 @@ class OntologyGraph:
             return list(self.g.successors(name))
         elif direction == "in":
             return list(self.g.predecessors(name))
-        return list(set(self.g.successors(name)) | set(self.g.predecessors(name)))
+        return sorted(set(self.g.successors(name)) | set(self.g.predecessors(name)))
 
     # --- Analysis ---
 
-    def find_cycles(self) -> list[list[str]]:
-        """Find all simple cycles in the graph."""
+    def find_cycles(
+        self,
+        max_cycles: int = 1000,
+        max_len: int | None = 12,
+    ) -> list[list[str]]:
+        """Find simple cycles in the graph, bounded against dense-graph blowup."""
+        if max_cycles <= 0:
+            return []
         try:
-            return list(nx.simple_cycles(self.g))
+            try:
+                it = (
+                    nx.simple_cycles(self.g, length_bound=max_len)
+                    if max_len is not None
+                    else nx.simple_cycles(self.g)
+                )
+            except TypeError:
+                it = nx.simple_cycles(self.g)
+            cycles: list[list[str]] = []
+            for cyc in it:
+                if max_len is not None and len(cyc) > max_len:
+                    continue
+                cycles.append(cyc)
+                if len(cycles) >= max_cycles:
+                    break
+            return cycles
         except nx.NetworkXError:
             return []
 
@@ -116,12 +137,13 @@ class OntologyGraph:
         return [c for c in nx.weakly_connected_components(self.g)]
 
     def subgraph(self, names: list[str]) -> OntologyGraph:
+        name_set = set(names)
         sub = OntologyGraph(schema=self.schema)
-        for name in names:
+        for name in name_set:
             if name in self._entities:
                 sub.add_entity(self._entities[name])
         for u, v, data in self.g.edges(data=True):
-            if u in names and v in names:
+            if u in name_set and v in name_set:
                 sub.g.add_edge(u, v, **data)
         return sub
 
@@ -185,7 +207,7 @@ class OntologyGraph:
             rt = data.get("relation_type", "unknown")
             rel_type_counts[rt] = rel_type_counts.get(rt, 0) + 1
 
-        cycles = self.find_cycles()
+        cycles = self.find_cycles(max_cycles=1000, max_len=12)
 
         return {
             "n_entities": self.n_entities,

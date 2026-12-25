@@ -19,6 +19,14 @@ MAX_CYCLE_LEN = 8
 MAX_CYCLES = 50
 
 
+def _canonicalize_cycle(cyc: list[str]) -> list[str]:
+    """Rotate a cycle so its lexicographically smallest node comes first."""
+    if len(cyc) <= 1:
+        return list(cyc)
+    min_idx = min(range(len(cyc)), key=cyc.__getitem__)
+    return list(cyc[min_idx:]) + list(cyc[:min_idx])
+
+
 def enumerate_cycles(
     relations: list[dict],
     *,
@@ -54,7 +62,7 @@ def enumerate_cycles(
             for cyc in nx.simple_cycles(g, length_bound=max_len):
                 if len(cyc) <= 1:
                     continue  # skip self-loops — they're reported separately below
-                enumerated.append(cyc)
+                enumerated.append(_canonicalize_cycle(cyc))
                 if len(enumerated) >= max_cycles * 4:
                     # Over-collect so sorting-by-length picks the shortest.
                     break
@@ -62,7 +70,7 @@ def enumerate_cycles(
             # Older NetworkX: no length_bound kwarg. Fall back.
             for cyc in nx.simple_cycles(g):
                 if 2 <= len(cyc) <= max_len:
-                    enumerated.append(cyc)
+                    enumerated.append(_canonicalize_cycle(cyc))
                 if len(enumerated) >= max_cycles * 4:
                     break
         # Self-loops: simple_cycles treats them as 1-cycles.

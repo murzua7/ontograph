@@ -206,3 +206,134 @@ def test_threshold_one_disables_fuzzy_antonym_fusion():
         threshold=1.0, fusion_log=log,
     )
     assert len(out) == 2 and log == []
+
+
+def test_threshold_one_skips_sequence_matcher(monkeypatch):
+    import ontograph.resolver as res_mod
+
+    def _boom(a, b):
+        raise AssertionError("_similarity must not run when threshold >= 1.0")
+
+    monkeypatch.setattr(res_mod, "_similarity", _boom)
+    out, _ = resolve_entities(
+        [_ent("Alpha"), _ent("Beta", doc="e.pdf")],
+        threshold=1.0,
+    )
+    assert len(out) == 2
+
+
+def test_stage3b_entity_aliases_respect_entity_type():
+    e1 = Entity(name="Bank", entity_type="agent", aliases=["Credit hub"])
+    e2 = Entity(name="Credit hub", entity_type="market")
+    e3 = Entity(name="Market maker", entity_type="agent", aliases=["Bank"])
+    out, _ = resolve_entities([e1, e2], threshold=1.0)
+    assert len(out) == 2  # different types must NOT fuse via entity.aliases
+    out2, _ = resolve_entities([e1, e3], threshold=1.0)
+    assert len(out2) == 1  # same type fuses
+
+
+def test_resolve_entities_preserves_discipline_v1_fields():
+    from ontograph.models import CitationAnchor, CodeAnchor, DocAnchor
+
+    e1 = Entity(
+        name="Taylor Rule",
+        entity_type="mechanism",
+        code_anchors=[CodeAnchor(repo="r", path="a.py", line=10, symbol="taylor")],
+        citation_anchors=[CitationAnchor(key="taylor1993", pages="195")],
+        doc_anchors=[DocAnchor(document="p1.md", char_start=0, char_end=10, line=1)],
+        abstract=False,
+        confidence=0.6,
+        metadata={"k1": "v1"},
+    )
+    e2 = Entity(
+        name="taylor rule",
+        entity_type="mechanism",
+        code_anchors=[
+            CodeAnchor(repo="r", path="a.py", line=10, symbol="taylor"),
+            CodeAnchor(repo="r", path="b.py", line=20, symbol="taylor_v2"),
+        ],
+        citation_anchors=[CitationAnchor(key="clarida2000")],
+        doc_anchors=[DocAnchor(document="p2.md", char_start=5, char_end=15, line=2)],
+        abstract=True,
+        abstract_rationale="also cited abstractly",
+        confidence=0.9,
+        metadata={"k2": "v2"},
+    )
+    unmatched = Entity(
+        name="Phillips Curve",
+        entity_type="constraint",
+        code_anchors=[CodeAnchor(repo="r", path="c.py", line=3, symbol="pc")],
+        citation_anchors=[CitationAnchor(key="phillips1958")],
+        doc_anchors=[DocAnchor(document="p1.md", char_start=20, char_end=35, line=4)],
+        abstract=True,
+        abstract_rationale="macro identity",
+        confidence=0.75,
+        metadata={"tag": "core"},
+    )
+    out, _ = resolve_entities([e1, e2, unmatched], threshold=1.0)
+    by_name = {e.name: e for e in out}
+    tr = by_name["Taylor Rule"]
+    assert len(tr.code_anchors) == 2
+    assert len(tr.citation_anchors) == 2
+    assert len(tr.doc_anchors) == 2
+    assert tr.abstract is True
+    assert tr.abstract_rationale == "also cited abstractly"
+    assert tr.confidence == 0.9
+    assert tr.metadata == {"k1": "v1", "k2": "v2"}
+
+    pc = by_name["Phillips Curve"]
+    assert len(pc.code_anchors) == 1
+    assert len(pc.citation_anchors) == 1
+    assert len(pc.doc_anchors) == 1
+    assert pc.abstract is True
+    assert pc.abstract_rationale == "macro identity"
+    assert pc.confidence == 0.75
+    assert pc.metadata == {"tag": "core"}
+
+
+def test_load_canonical_aliases_uses_yaml_and_vocab_is_clean(tmp_path):
+    import yaml
+
+    custom = tmp_path / "vocab.yaml"
+    custom.write_text(
+        'version: 1\ngroups:\n  - key: x\n    canonical: "Policy: rate"\n    aliases: ["r_t", "base rate"]\n',
+        encoding="utf-8",
+    )
+    loaded = load_canonical_aliases(custom)
+    assert loaded == {"r_t": "Policy: rate", "base rate": "Policy: rate"}
+
+    vocab_path = SCHEMAS / "canonical_entities.yaml"
+    text = vocab_path.read_text(encoding="utf-8")
+    assert "outputs/" not in text
+    assert "france-litreview" not in text
+    data = yaml.safe_load(text)
+    keys = [g["key"] for g in data["groups"]]
+    assert len(keys) == len(set(keys))
+    canons = {g["canonical"].lower() for g in data["groups"]}
+    for g in data["groups"]:
+        for a in g.get("aliases") or []:
+            assert a.lower() not in canons
+
+
+def test_resolve_relations_preserves_self_loops_and_distinct_lag_edge_class():
+    from ontograph.models import Relation
+    from ontograph.resolver import resolve_relations
+
+    rels = [
+        Relation(source="Inflation", target="Inflation", relation_type="causes",
+                 sign="+", lag="across_step", edge_class="mechanism"),
+        Relation(source="CB", target="Central Bank", relation_type="feeds_into",
+                 sign="+", lag="within_step", edge_class="mechanism"),
+        Relation(source="A", target="B", relation_type="causes",
+                 sign="+", lag="within_step", edge_class="mechanism"),
+        Relation(source="A", target="B", relation_type="causes",
+                 sign="+", lag="across_step", edge_class="mechanism"),
+        Relation(source="A", target="B", relation_type="causes",
+                 sign="+", lag="within_step", edge_class="structural"),
+    ]
+    out = resolve_relations(rels, {"CB": "Central Bank"})
+    # Genuine self-loop survives; alias-collapsed CB->Central Bank is dropped;
+    # distinct (lag, edge_class) variants survive.
+    assert len(out) == 4
+    assert any(r.source == "Inflation" and r.target == "Inflation" for r in out)
+    assert len([r for r in out if r.source == "A" and r.target == "B"]) == 3

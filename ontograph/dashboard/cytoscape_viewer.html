@@ -1364,6 +1364,13 @@
         fit: true,
         padding: 50
       },
+      'cose': {
+        name: 'cose',
+        animate: true,
+        animationDuration: 400,
+        fit: true,
+        padding: 50
+      },
       'circle': {
         name: 'circle',
         animate: true,
@@ -1432,17 +1439,22 @@
       const item = document.createElement('label');
       item.className = 'legend-item';
 
+      const safeType = escapeHtml(type);
+      const safeLabel = escapeHtml(type.replace(/_/g, ' '));
+      const safeColor = escapeHtml(color);
+      const safeSwatch = escapeHtml(swatchClass);
+
       let swatchHtml;
       if (swatchClass === 'triangle') {
-        swatchHtml = `<span class="legend-swatch triangle" style="border-bottom-color: ${color};"></span>`;
+        swatchHtml = `<span class="legend-swatch triangle" style="border-bottom-color: ${safeColor};"></span>`;
       } else {
-        swatchHtml = `<span class="legend-swatch ${swatchClass}" style="background: ${color};"></span>`;
+        swatchHtml = `<span class="legend-swatch ${safeSwatch}" style="background: ${safeColor};"></span>`;
       }
 
       item.innerHTML = `
-        <input type="checkbox" checked data-type="${type}" data-filter="node">
+        <input type="checkbox" checked data-type="${safeType}" data-filter="node">
         ${swatchHtml}
-        <span class="legend-label">${type.replace(/_/g, ' ')}</span>
+        <span class="legend-label">${safeLabel}</span>
         <span class="legend-count">${count}</span>
       `;
       nodeContainer.appendChild(item);
@@ -1456,13 +1468,17 @@
       const color = EDGE_COLORS[type] || dynamicColor(type);
       const style = EDGE_STYLES[type] || 'solid';
       const swatchClass = style === 'solid' ? '' : style;
+      const safeType = escapeHtml(type);
+      const safeLabel = escapeHtml(type.replace(/_/g, ' '));
+      const safeColor = escapeHtml(color);
+      const safeSwatch = escapeHtml(swatchClass);
 
       const item = document.createElement('label');
       item.className = 'legend-item';
       item.innerHTML = `
-        <input type="checkbox" checked data-type="${type}" data-filter="edge">
-        <span class="legend-edge-swatch ${swatchClass}" style="background: ${color}; ${swatchClass ? `border-top-color: ${color};` : ''}"></span>
-        <span class="legend-label">${type.replace(/_/g, ' ')}</span>
+        <input type="checkbox" checked data-type="${safeType}" data-filter="edge">
+        <span class="legend-edge-swatch ${safeSwatch}" style="background: ${safeColor}; ${safeSwatch ? `border-top-color: ${safeColor};` : ''}"></span>
+        <span class="legend-label">${safeLabel}</span>
         <span class="legend-count">${count}</span>
       `;
       edgeContainer.appendChild(item);
@@ -1638,10 +1654,10 @@
         for (const c of outgoing) {
           const cColor = ENTITY_COLORS[c.node.data('entity_type')] || DEFAULT_COLOR;
           connHtml += `
-            <div class="detail-connection" data-node-id="${c.node.id()}">
-              <span class="conn-dot" style="background: ${cColor};"></span>
+            <div class="detail-connection" data-node-id="${escapeHtml(c.node.id())}">
+              <span class="conn-dot" style="background: ${escapeHtml(cColor)};"></span>
               <span class="conn-name">${escapeHtml(c.node.data('label'))}</span>
-              <span class="conn-relation">${c.relation.replace(/_/g, ' ')}</span>
+              <span class="conn-relation">${escapeHtml(String(c.relation || '').replace(/_/g, ' '))}</span>
               <span class="conn-direction">&rarr;</span>
             </div>`;
         }
@@ -1652,10 +1668,10 @@
         for (const c of incoming) {
           const cColor = ENTITY_COLORS[c.node.data('entity_type')] || DEFAULT_COLOR;
           connHtml += `
-            <div class="detail-connection" data-node-id="${c.node.id()}">
-              <span class="conn-dot" style="background: ${cColor};"></span>
+            <div class="detail-connection" data-node-id="${escapeHtml(c.node.id())}">
+              <span class="conn-dot" style="background: ${escapeHtml(cColor)};"></span>
               <span class="conn-name">${escapeHtml(c.node.data('label'))}</span>
-              <span class="conn-relation">${c.relation.replace(/_/g, ' ')}</span>
+              <span class="conn-relation">${escapeHtml(String(c.relation || '').replace(/_/g, ' '))}</span>
               <span class="conn-direction">&larr;</span>
             </div>`;
         }
@@ -1789,7 +1805,9 @@
       }
       // Highlight edges along path
       for (let i = 0; i < path.length - 1; i++) {
-        cy.edges(`[source = "${path[i]}"][target = "${path[i+1]}"]`).removeClass('dimmed').addClass('path-highlight');
+        const srcSel = escapeSelector(path[i]);
+        const tgtSel = escapeSelector(path[i + 1]);
+        cy.edges(`[source = "${srcSel}"][target = "${tgtSel}"]`).removeClass('dimmed').addClass('path-highlight');
       }
     });
 
@@ -1798,7 +1816,8 @@
     cy.animate({ fit: { eles: pathEles, padding: 80 }, duration: 400 });
 
     // Show result bar
-    resultBar.textContent = `Path (${path.length} hops): ${path.join(' → ')}`;
+    const hops = Math.max(0, path.length - 1);
+    resultBar.textContent = `Path (${hops} ${hops === 1 ? 'hop' : 'hops'}): ${path.join(' → ')}`;
     resultBar.classList.add('visible');
   }
 
@@ -1856,9 +1875,17 @@
   }
 
   function escapeHtml(str) {
-    const div = document.createElement('div');
-    div.textContent = str;
-    return div.innerHTML;
+    return String(str == null ? '' : str).replace(/[&<>"']/g, c => ({
+      '&': '&amp;',
+      '<': '&lt;',
+      '>': '&gt;',
+      '"': '&quot;',
+      "'": '&#39;'
+    }[c]));
+  }
+
+  function escapeSelector(str) {
+    return String(str == null ? '' : str).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
   }
 
   // ═══════════════════════════════════════════════════════════════
@@ -2086,7 +2113,9 @@
     } catch (err) {
       console.error('Failed to initialize graph:', err);
       document.body.innerHTML = '<div style="color:#f85149;padding:40px;font-family:monospace">'
-        + '<h2>Graph initialization error</h2><pre>' + err.stack + '</pre></div>';
+        + '<h2>Graph initialization error</h2><pre>'
+        + escapeHtml(err && (err.stack || err.message || err))
+        + '</pre></div>';
     }
 
     // Always hide loading

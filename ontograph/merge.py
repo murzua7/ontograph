@@ -71,6 +71,33 @@ class MergeReport:
 
 # ── Entity merge helper ─────────────────────────────────────────────────
 
+def _clone_entity(
+    entity: Entity,
+    *,
+    name: str | None = None,
+    extra_alias: str | None = None,
+) -> Entity:
+    """Shallow-clone an Entity so downstream KG operations cannot mutate it."""
+    aliases = list(entity.aliases)
+    target_name = name if name is not None else entity.name
+    if extra_alias and extra_alias != target_name and extra_alias not in aliases:
+        aliases.append(extra_alias)
+    return Entity(
+        name=target_name,
+        entity_type=entity.entity_type,
+        aliases=aliases,
+        observations=list(entity.observations),
+        provenance=list(entity.provenance),
+        metadata=dict(entity.metadata),
+        code_anchors=list(entity.code_anchors),
+        citation_anchors=list(entity.citation_anchors),
+        doc_anchors=list(entity.doc_anchors),
+        abstract=entity.abstract,
+        abstract_rationale=entity.abstract_rationale,
+        confidence=entity.confidence,
+    )
+
+
 def _merge_entity_pair(primary: Entity, secondary: Entity) -> Entity:
     """Combine a matched pair into a single canonical entity.
 
@@ -84,9 +111,10 @@ def _merge_entity_pair(primary: Entity, secondary: Entity) -> Entity:
         aliases=list(primary.aliases),
         observations=list(primary.observations),
         provenance=list(primary.provenance),
-        metadata=dict(primary.metadata),
+        metadata={**secondary.metadata, **primary.metadata},
         code_anchors=list(primary.code_anchors),
         citation_anchors=list(primary.citation_anchors),
+        doc_anchors=list(primary.doc_anchors),
         abstract=primary.abstract and secondary.abstract,
         abstract_rationale=primary.abstract_rationale or secondary.abstract_rationale,
         confidence=max(primary.confidence, secondary.confidence),
@@ -104,13 +132,24 @@ def _merge_entity_pair(primary: Entity, secondary: Entity) -> Entity:
 
     existing_codes = {(a.repo, a.path, a.line, a.symbol) for a in merged.code_anchors}
     for a in secondary.code_anchors:
-        if (a.repo, a.path, a.line, a.symbol) not in existing_codes:
+        key = (a.repo, a.path, a.line, a.symbol)
+        if key not in existing_codes:
             merged.code_anchors.append(a)
+            existing_codes.add(key)
 
     existing_cites = {(c.key, c.pages) for c in merged.citation_anchors}
     for c in secondary.citation_anchors:
-        if (c.key, c.pages) not in existing_cites:
+        key = (c.key, c.pages)
+        if key not in existing_cites:
             merged.citation_anchors.append(c)
+            existing_cites.add(key)
+
+    existing_docs = {(d.document, d.char_start, d.char_end, d.line) for d in merged.doc_anchors}
+    for d in secondary.doc_anchors:
+        key = (d.document, d.char_start, d.char_end, d.line)
+        if key not in existing_docs:
+            merged.doc_anchors.append(d)
+            existing_docs.add(key)
 
     return merged
 
@@ -214,15 +253,25 @@ def merge_extractions(
             continue
         ast_ent = ast_entities[idx]
         used_ast.add(idx)
-        # Both entities enter the agreement bucket as-is.
-        report.agreement_entities.append(llm_ent)
-        report.agreement_entities.append(ast_ent)
-        name_map_llm[llm_ent.name] = llm_ent.name
-        name_map_ast[ast_ent.name] = ast_ent.name
+        # Clone both entities and disambiguate colliding names so both survive
+        # in the KG without mutating inputs or creating a self-loop `implements`.
+        if llm_ent.name == ast_ent.name:
+            llm_node = _clone_entity(
+                llm_ent,
+                name=f"{llm_ent.name} ({llm_ent.entity_type})",
+                extra_alias=llm_ent.name,
+            )
+        else:
+            llm_node = _clone_entity(llm_ent)
+        ast_node = _clone_entity(ast_ent)
+        report.agreement_entities.append(llm_node)
+        report.agreement_entities.append(ast_node)
+        name_map_llm[llm_ent.name] = llm_node.name
+        name_map_ast[ast_ent.name] = ast_node.name
         # Implements relation: theory → mechanism binding.
         report.agreement_relations.append(Relation(
-            source=llm_ent.name,
-            target=ast_ent.name,
+            source=llm_node.name,
+            target=ast_node.name,
             relation_type="implements",
             edge_class="identity",
             sign="unknown",
@@ -263,20 +312,56 @@ def merge_extractions(
         ast_rels = ast_rel_index[key]
         consumed_llm_keys.add(key)
         consumed_ast_keys.add(key)
-        # Take the first LLM relation as the agreement relation; record
-        # sign conflicts across any pair of paired-sign disagreements.
+        # Take the first LLM relation as the base agreement relation; prefer
+        # a concrete AST sign when LLM is silent ("unknown"), union provenance
+        # and metadata, and record sign conflicts across paired disagreements.
         canonical = llm_rels[0]
+        chosen_sign = canonical.sign
+        if chosen_sign == "unknown":
+            for ast_r in ast_rels:
+                if ast_r.sign != "unknown":
+                    chosen_sign = ast_r.sign
+                    break
+        chosen_lag = canonical.lag
+        if chosen_lag == "unknown":
+            for ast_r in ast_rels:
+                if ast_r.lag != "unknown":
+                    chosen_lag = ast_r.lag
+                    break
+        chosen_form = canonical.form
+        if chosen_form == "unknown":
+            for ast_r in ast_rels:
+                if ast_r.form != "unknown":
+                    chosen_form = ast_r.form
+                    break
+        merged_prov = list(canonical.provenance)
+        seen_prov = {(p.document, p.section, p.passage, p.char_offset) for p in merged_prov}
+        merged_meta = dict(canonical.metadata)
+        merged_cond = list(canonical.conditional_on)
+        max_conf = canonical.confidence
+        for r in llm_rels[1:] + ast_rels:
+            for p in r.provenance:
+                pkey = (p.document, p.section, p.passage, p.char_offset)
+                if pkey not in seen_prov:
+                    merged_prov.append(p)
+                    seen_prov.add(pkey)
+            for mk, mv in r.metadata.items():
+                merged_meta.setdefault(mk, mv)
+            for c in r.conditional_on:
+                if c not in merged_cond:
+                    merged_cond.append(c)
+            max_conf = max(max_conf, r.confidence)
         canonical = Relation(
             source=src, target=tgt, relation_type=canonical.relation_type,
             weight=canonical.weight,
-            provenance=list(canonical.provenance),
-            metadata=dict(canonical.metadata),
-            sign=canonical.sign,
-            lag=canonical.lag,
-            form=canonical.form,
-            conditional_on=list(canonical.conditional_on),
+            provenance=merged_prov,
+            metadata=merged_meta,
+            sign=chosen_sign,
+            lag=chosen_lag,
+            form=chosen_form,
+            conditional_on=merged_cond,
             edge_class=canonical.edge_class,
-            confidence=canonical.confidence,
+            confidence=max_conf,
         )
         report.agreement_relations.append(canonical)
         for llm_r in llm_rels:
@@ -297,7 +382,7 @@ def merge_extractions(
     # ── Build output KG ──────────────────────────────────────────────
     kg = KnowledgeGraph()
     for ent in report.agreement_entities:
-        kg.add_entity(ent)
+        kg.add_entity(_clone_entity(ent))
     for rel in report.agreement_relations:
         kg.add_relation(rel)
 

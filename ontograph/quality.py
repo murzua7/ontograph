@@ -112,8 +112,7 @@ def _groundedness(kg: KnowledgeGraph, validation: dict[str, Any]) -> dict[str, A
 # ── Anchor resolution (flag-gated; default OFF) ─────────────────────────
 #
 # Groundedness checks anchor SHAPE; nothing in the gate ever opened a file, so
-# a fabricated anchor scored the same as a real one (content-blindness probe,
-# knowledge-vault outputs/probes/2026-08-16-ontograph-gate-content-blindness).
+# a fabricated anchor scored the same as a real one.
 # This pass resolves every code anchor against a caller-supplied mapping of
 # repo name to filesystem root: root known, file exists, line within the file,
 # and, when the anchor names a symbol, the symbol text present in the file (a
@@ -123,15 +122,34 @@ def _groundedness(kg: KnowledgeGraph, validation: dict[str, Any]) -> dict[str, A
 # Citation anchors are counted but not checked; resolving them needs a
 # bibliography, which the gate does not have.
 
-def _find_document(name: str, doc_roots: list[Path]) -> Path | None:
+def _find_document(name: str, doc_roots: list[Path]) -> tuple[Path | None, str | None]:
+    """Locate `name` within `doc_roots`, rejecting path traversal escapes.
+
+    Returns (resolved_path, error_reason).
+    """
+    if not doc_roots:
+        return None, "document not found"
+    resolved_roots = [r.resolve() for r in doc_roots]
     p = Path(name)
-    if p.is_absolute() and p.is_file():
-        return p
-    for root in doc_roots:
-        cand = root / name
+    if p.is_absolute():
+        resolved = p.resolve()
+        if not any(resolved.is_relative_to(r) for r in resolved_roots):
+            return None, "path escapes doc root"
+        if resolved.is_file():
+            return resolved, None
+        return None, "document not found"
+
+    escaped = False
+    for r in resolved_roots:
+        cand = (r / name).resolve()
+        if not cand.is_relative_to(r):
+            escaped = True
+            continue
         if cand.is_file():
-            return cand
-    return None
+            return cand, None
+    if escaped:
+        return None, "path escapes doc root"
+    return None, "document not found"
 
 
 def _resolve_doc(a, doc_roots: list[Path]) -> tuple[str | None, bool]:
@@ -143,9 +161,9 @@ def _resolve_doc(a, doc_roots: list[Path]) -> tuple[str | None, bool]:
     fabrication. Only anchors of grounding grade (a char offset or a line)
     are ever passed here, matching what is_grounded credits.
     """
-    doc = _find_document(a.document, doc_roots)
+    doc, err = _find_document(a.document, doc_roots)
     if doc is None:
-        return "document not found", False
+        return err or "document not found", False
     try:
         text = doc.read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -198,8 +216,11 @@ def _resolution(kg: KnowledgeGraph,
             if root is None:
                 reason = "unknown repo root"
             else:
-                f = root / a.path
-                if not f.is_file():
+                resolved_root = root.resolve()
+                f = (root / a.path).resolve()
+                if not f.is_relative_to(resolved_root):
+                    reason = "path escapes repo root"
+                elif not f.is_file():
                     reason = "file missing"
                 else:
                     try:
@@ -444,6 +465,14 @@ def _consistency(kg: KnowledgeGraph) -> dict[str, Any]:
 
 # ── Cycle count (decomposed by lag) ─────────────────────────────────────
 
+def _is_across_step_lag(lag: str | None) -> bool:
+    if not isinstance(lag, str):
+        return False
+    if lag == "across_step":
+        return True
+    return lag.startswith("Q+") and lag[2:].isdigit() and int(lag[2:]) >= 1
+
+
 def _cycle_count(kg: KnowledgeGraph) -> dict[str, Any]:
     def _count_cycles_in(edges: list[tuple[str, str]]) -> int:
         if not edges:
@@ -463,7 +492,7 @@ def _cycle_count(kg: KnowledgeGraph) -> dict[str, Any]:
         return count
 
     within_edges = [(r.source, r.target) for r in kg.relations if r.lag == "within_step"]
-    across_edges = [(r.source, r.target) for r in kg.relations if r.lag == "across_step"]
+    across_edges = [(r.source, r.target) for r in kg.relations if _is_across_step_lag(r.lag)]
     return {
         "within_step": _count_cycles_in(within_edges),
         "across_step": _count_cycles_in(across_edges),

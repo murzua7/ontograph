@@ -1,19 +1,12 @@
-"""Anchor resolution (flag-gated) - regression fixtures from the
-content-blindness probe of 2026-08-16 (knowledge-vault
-outputs/probes/2026-08-16-ontograph-gate-content-blindness).
+"""Anchor resolution (flag-gated) - regression fixtures for the four
+claim classes (supported, grounded-but-unrelated, baseless, phantom):
 
-The probe's four claims, rebuilt at HEAD with code anchors (the probe's A and
-B used document anchors, which exist only on the rescued 2026-04-21 branch;
-their classes are represented here with code anchors so the fixtures bind at
-HEAD):
   A  supported                anchor into a real file, real line, real symbol
   B  grounded-but-unrelated   anchor into a REAL file whose content has nothing
                               to do with the claim - resolution must PASS it,
                               because content belongs to the judged axis
   C  baseless                 no anchor (groundedness catches it, unchanged)
-  D  grounded-by-phantom      the probe's exact fabricated anchor - resolution
-                              must FAIL it, which is the class this pass exists
-                              to kill
+  D  grounded-by-phantom      fabricated anchor - resolution must FAIL it
 """
 import textwrap
 
@@ -252,3 +245,33 @@ def test_non_grounding_grade_doc_anchor_is_skipped(schema, doc_root):
     report = compute_quality_report(
         _build([a]), schema, resolve_anchors=True, doc_roots=[str(doc_root)])
     assert report.resolution["checked"] == 0
+
+
+def test_code_and_doc_anchor_path_traversal_rejected(schema, tmp_path):
+    secret = tmp_path / "secret.txt"
+    secret.write_text("TOP_SECRET_LINE\n", encoding="utf-8")
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    docs = tmp_path / "docs"
+    docs.mkdir()
+
+    code_escape = _ent(
+        "code_escape",
+        code=[CodeAnchor(repo="dabs", path="../secret.txt", line=1, symbol="TOP_SECRET_LINE")],
+    )
+    doc_escape = _doc_ent("doc_escape", "../secret.txt", "TOP_SECRET_LINE", 0, 15)
+    abs_doc_escape = _doc_ent("abs_doc_escape", str(secret), "TOP_SECRET_LINE", 0, 15)
+
+    report = compute_quality_report(
+        _build([code_escape, doc_escape, abs_doc_escape]),
+        schema,
+        resolve_anchors=True,
+        anchor_roots={"dabs": str(repo)},
+        doc_roots=[str(docs)],
+    )
+    assert not report.gates_passed
+    reasons = {u["entity"]: u["reason"] for u in report.resolution["unresolvable"]}
+    assert reasons["code_escape"] == "path escapes repo root"
+    assert reasons["doc_escape"] == "path escapes doc root"
+    assert reasons["abs_doc_escape"] == "path escapes doc root"

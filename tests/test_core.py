@@ -215,6 +215,26 @@ class TestGraph:
         assert g2.n_entities == 3
         assert g2.n_relations == 3
 
+    def test_find_cycles_bounded_and_neighbors_sorted(self):
+        from ontograph.models import Entity, Relation
+        from ontograph.graph import OntologyGraph
+
+        g = OntologyGraph()
+        nodes = [f"N{i}" for i in range(6)]
+        for n in nodes:
+            g.add_entity(Entity(name=n, entity_type="agent"))
+        for u in nodes:
+            for v in nodes:
+                if u != v:
+                    g.add_relation(Relation(source=u, target=v, relation_type="causes"))
+        capped = g.find_cycles(max_cycles=10, max_len=4)
+        assert len(capped) == 10
+        assert all(len(c) <= 4 for c in capped)
+        assert g.neighbors("N0", "both") == sorted(n for n in nodes if n != "N0")
+        sub = g.subgraph(["N0", "N1", "N0"])
+        assert sub.n_entities == 2
+        assert sub.n_relations == 2
+
 
 # ── Export ──
 

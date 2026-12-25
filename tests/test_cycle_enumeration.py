@@ -135,3 +135,16 @@ class TestUnknownSign:
         cycles = enumerate_cycles(rels)
         assert len(cycles) == 1
         assert cycles[0]["product"] == "unknown"
+
+
+class TestCanonicalRotation:
+    def test_cycle_starts_at_lexicographically_smallest_node(self):
+        rels = [
+            _rel("z", "a", sign="+"),
+            _rel("a", "m", sign="-"),
+            _rel("m", "z", sign="+"),
+        ]
+        cycles = enumerate_cycles(rels)
+        assert len(cycles) == 1
+        assert cycles[0]["nodes"] == ["a", "m", "z"]
+        assert cycles[0]["product"] == "-"

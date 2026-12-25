@@ -1,8 +1,11 @@
+# Lightweight core dependencies (CLI, extraction, graph analysis, 3D HTML viewer, exports).
+# Install optional extras with uv:
+#   uv sync --extra pdf         # PDF parsing (pdfplumber)
+#   uv sync --extra llm         # LLM API backends (anthropic, openai)
+#   uv sync --extra dashboard   # Streamlit dashboard (streamlit, streamlit-agraph, plotly, pandas)
+#   uv sync --extra all         # All optional extras and dev tools
 networkx>=3.0
 pyyaml>=6.0
 beautifulsoup4>=4.12
 lxml>=5.0
 rich>=13.0
-streamlit>=1.28
-streamlit-agraph>=0.0.45
-plotly>=5.18

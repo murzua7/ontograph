@@ -446,6 +446,22 @@ class TestCycleCount:
         assert rep.cycle_count["within_step"] == 0
         assert rep.gates_passed is True
 
+    def test_quarterly_qk_lag_counted_in_across_step_cycles(self, tmp_path):
+        from ontograph.quality import compute_quality_report
+        schema = _schema(tmp_path, validation={
+            "cycle_policy": {"within_step": "forbid", "across_step": "forbid"},
+        })
+        rels = [
+            _mk_rel("a", "b", lag="Q+1"),
+            _mk_rel("b", "a", lag="Q+2"),
+        ]
+        kg = _kg([_mk_entity(n, "mechanism", grounded=True) for n in ["a", "b"]], rels)
+        rep = compute_quality_report(kg, schema)
+        assert rep.cycle_count["across_step"] == 1
+        assert rep.cycle_count["within_step"] == 0
+        assert rep.gates_passed is False
+        assert any("cycle-across_step" in f for f in rep.failures)
+
 
 # ── 7. Full gate integration ───────────────────────────────────────────
 

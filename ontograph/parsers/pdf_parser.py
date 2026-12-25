@@ -8,10 +8,10 @@ from ontograph.parsers import ParsedDocument, Section
 
 
 def parse_pdf(path: Path) -> ParsedDocument:
-    """Parse a PDF file into sections.
+    """Parse a PDF file into sections with DocAnchor-compatible char offsets.
 
-    Uses pdfplumber for text extraction. Falls back to plain page-by-page
-    extraction if section headings cannot be detected.
+    Uses pdfplumber for text extraction. Prefers `pdf.metadata["Title"]` when
+    present, falling back to the first non-empty line of page 1 or the file stem.
     """
     try:
         import pdfplumber
@@ -20,27 +20,41 @@ def parse_pdf(path: Path) -> ParsedDocument:
             "PDF parsing requires pdfplumber. Install with: uv add pdfplumber"
         )
 
-    sections = []
-    full_text_parts = []
+    sections: list[Section] = []
+    full_text_parts: list[str] = []
+    pdf_title = ""
 
     with pdfplumber.open(path) as pdf:
+        meta = getattr(pdf, "metadata", None) or {}
+        if isinstance(meta, dict):
+            raw_title = meta.get("Title") or meta.get("title") or ""
+            if isinstance(raw_title, str):
+                pdf_title = raw_title.strip()
+
+        cursor = 0
         for i, page in enumerate(pdf.pages):
+            if i > 0:
+                cursor += 2  # "\n\n" separator used when joining full_text_parts
             text = page.extract_text() or ""
             full_text_parts.append(text)
-            if text.strip():
+            stripped = text.strip()
+            if stripped:
+                leading_ws = len(text) - len(text.lstrip())
                 sections.append(Section(
                     heading=f"Page {i + 1}",
-                    text=text.strip(),
+                    text=stripped,
                     page=i + 1,
+                    char_offset=cursor + leading_ws,
                 ))
+            cursor += len(text)
 
     full_text = "\n\n".join(full_text_parts)
-    title = path.stem
+    title = pdf_title or path.stem
 
-    # Try to extract title from first page
-    if sections:
+    # Fallback: try to extract title from first page when PDF metadata has none
+    if not pdf_title and sections:
         first_lines = sections[0].text.split("\n")
-        if first_lines:
+        if first_lines and first_lines[0].strip():
             title = first_lines[0][:100].strip()
 
     return ParsedDocument(

@@ -17,8 +17,6 @@ from ontograph.graph import OntologyGraph
 from ontograph.schema import load_schema, OntologySchema, SCHEMAS_DIR
 from ontograph.export import export_mermaid, export_jsonld
 
-st.set_page_config(page_title="ontograph", page_icon="🕸", layout="wide")
-
 
 # ---------------------------------------------------------------------------
 # State helpers
@@ -104,9 +102,12 @@ def _extract_from_upload(doc_file):
     suffix = "." + (doc_file.name.split(".")[-1] if "." in doc_file.name else "txt")
     with tempfile.NamedTemporaryFile(suffix=suffix, delete=False, mode="wb") as f:
         f.write(doc_file.read())
-        tmp_path = f.name
+        tmp_path = Path(f.name)
 
-    doc = parse_document(tmp_path)
+    try:
+        doc = parse_document(tmp_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
     entities, relations = extract_from_document(doc, schema)
 
     graph = _get_graph() or OntologyGraph(schema=schema)
@@ -256,7 +257,7 @@ def render_entity_table():
 
     search = st.text_input("Search entities")
     if search:
-        mask = df["Name"].str.contains(search, case=False, na=False)
+        mask = df["Name"].str.contains(search, case=False, na=False, regex=False)
         df = df[mask]
 
     st.dataframe(df.sort_values("Degree", ascending=False), use_container_width=True, hide_index=True)
@@ -387,8 +388,12 @@ def render_export():
         import tempfile
         from ontograph.export import export_graphml
         with tempfile.NamedTemporaryFile(suffix=".graphml", delete=False) as f:
-            export_graphml(graph, f.name)
-            graphml_data = Path(f.name).read_text(encoding="utf-8")
+            tmp_path = Path(f.name)
+        try:
+            export_graphml(graph, tmp_path)
+            graphml_data = tmp_path.read_text(encoding="utf-8")
+        finally:
+            tmp_path.unlink(missing_ok=True)
         st.download_button("GraphML", graphml_data, file_name="ontograph.graphml", mime="application/xml")
 
     # Mermaid preview
@@ -402,6 +407,8 @@ def render_export():
 # ---------------------------------------------------------------------------
 
 def main():
+    st.set_page_config(page_title="ontograph", page_icon="🕸", layout="wide")
+
     # Auto-load graph from environment or command line
     if "graph" not in st.session_state:
         graph_path = os.environ.get("ONTOGRAPH_GRAPH")
@@ -429,6 +436,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
-else:
     main()

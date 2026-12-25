@@ -29,18 +29,23 @@ def sign_product(signs: Iterable[str]) -> str:
     """Fold a sequence of edge signs into a single net sign.
 
     Returns one of: "+", "-", "0", "±", "unknown". Empty input is "+"
-    (identity for zero-length paths).
+    (identity for zero-length paths). Commutative: any "unknown" or
+    unrecognised sign poisons the entire product regardless of position;
+    only when all signs are known does "0" annihilate the product.
     """
     current = "+"
     ambiguous = False
+    has_zero = False
     for s in signs:
         if s not in _VALID:
             return "unknown"
         if s == "0":
-            return "0"
-        if s == "±":
+            has_zero = True
+        elif s == "±":
             ambiguous = True
         elif s == "-":
             current = "-" if current == "+" else "+"
         # "+" leaves current unchanged
+    if has_zero:
+        return "0"
     return "±" if ambiguous else current

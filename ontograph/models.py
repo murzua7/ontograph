@@ -107,14 +107,17 @@ class Entity:
         responsible for combining `is_grounded()` with the abstract flag.
         """
         for a in self.code_anchors:
-            if a.path and a.repo:
+            if a.path and a.path.strip() and a.repo and a.repo.strip() and a.line is not None and a.line >= 1:
                 return True
         for c in self.citation_anchors:
-            if c.key:
+            if c.key and c.key.strip():
                 return True
         for d in self.doc_anchors:
-            if d.document and (d.char_start >= 0 or d.line is not None):
-                return True
+            if d.document and d.document.strip():
+                has_valid_span = d.char_start >= 0 and d.char_end >= d.char_start
+                has_valid_line = d.line is not None and d.line >= 1
+                if has_valid_span or has_valid_line:
+                    return True
         return False
 
 
@@ -156,20 +159,32 @@ class KnowledgeGraph:
             existing.aliases = sorted(set(existing.aliases + entity.aliases))
             existing.observations = sorted(set(existing.observations + entity.observations))
             existing.provenance.extend(entity.provenance)
+            existing.metadata = {**entity.metadata, **existing.metadata}
+            existing.confidence = max(existing.confidence, entity.confidence)
+            if entity.abstract and not existing.abstract:
+                existing.abstract = True
+            if entity.abstract_rationale and not existing.abstract_rationale:
+                existing.abstract_rationale = entity.abstract_rationale
             # Merge anchors by identity tuple to avoid duplicates.
             existing_codes = {(a.repo, a.path, a.line, a.symbol) for a in existing.code_anchors}
             for a in entity.code_anchors:
-                if (a.repo, a.path, a.line, a.symbol) not in existing_codes:
+                key = (a.repo, a.path, a.line, a.symbol)
+                if key not in existing_codes:
                     existing.code_anchors.append(a)
+                    existing_codes.add(key)
             existing_cites = {(c.key, c.pages) for c in existing.citation_anchors}
             for c in entity.citation_anchors:
-                if (c.key, c.pages) not in existing_cites:
+                key = (c.key, c.pages)
+                if key not in existing_cites:
                     existing.citation_anchors.append(c)
+                    existing_cites.add(key)
             existing_docs = {(d.document, d.char_start, d.char_end, d.line)
                              for d in existing.doc_anchors}
             for d in entity.doc_anchors:
-                if (d.document, d.char_start, d.char_end, d.line) not in existing_docs:
+                key = (d.document, d.char_start, d.char_end, d.line)
+                if key not in existing_docs:
                     existing.doc_anchors.append(d)
+                    existing_docs.add(key)
         else:
             self.entities[entity.name] = entity
 
@@ -185,15 +200,18 @@ class KnowledgeGraph:
 
     @classmethod
     def from_json(cls, data: str) -> KnowledgeGraph:
+        def _filter_fields(dc_cls: type, d: dict[str, Any]) -> dict[str, Any]:
+            return {k: v for k, v in d.items() if k in dc_cls.__dataclass_fields__}
+
         raw = json.loads(data)
         kg = cls(schema_name=raw.get("schema_name", "base"),
                  documents=raw.get("documents", []),
                  extraction=raw.get("extraction", {}))
         for name, edata in raw.get("entities", {}).items():
-            prov = [Provenance(**p) for p in edata.get("provenance", [])]
-            code_anchors = [CodeAnchor(**a) for a in edata.get("code_anchors", [])]
-            citation_anchors = [CitationAnchor(**c) for c in edata.get("citation_anchors", [])]
-            doc_anchors = [DocAnchor(**d) for d in edata.get("doc_anchors", [])]
+            prov = [Provenance(**_filter_fields(Provenance, p)) for p in edata.get("provenance", [])]
+            code_anchors = [CodeAnchor(**_filter_fields(CodeAnchor, a)) for a in edata.get("code_anchors", [])]
+            citation_anchors = [CitationAnchor(**_filter_fields(CitationAnchor, c)) for c in edata.get("citation_anchors", [])]
+            doc_anchors = [DocAnchor(**_filter_fields(DocAnchor, d)) for d in edata.get("doc_anchors", [])]
             kg.entities[name] = Entity(
                 name=edata["name"],
                 entity_type=edata["entity_type"],
@@ -209,7 +227,7 @@ class KnowledgeGraph:
                 confidence=edata.get("confidence", 1.0),
             )
         for rdata in raw.get("relations", []):
-            prov = [Provenance(**p) for p in rdata.get("provenance", [])]
+            prov = [Provenance(**_filter_fields(Provenance, p)) for p in rdata.get("provenance", [])]
             kg.relations.append(Relation(
                 source=rdata["source"],
                 target=rdata["target"],

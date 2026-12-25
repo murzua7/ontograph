@@ -443,11 +443,13 @@ def cmd_analyze(args):
         console.print(f"\n[bold]Max cascade depth:[/bold] {depth}")
 
 
-def cmd_export(args):
+def cmd_export(args) -> int:
     """Export a knowledge graph to another format."""
     from ontograph.models import KnowledgeGraph
     from ontograph.graph import OntologyGraph
-    from ontograph.export import export_graphml, export_mermaid, export_jsonld, export_obsidian_canvas
+    from ontograph.export import (
+        export_json, export_graphml, export_mermaid, export_jsonld, export_obsidian_canvas,
+    )
 
     kg = KnowledgeGraph.from_json(Path(args.input).read_text(encoding="utf-8"))
     graph = OntologyGraph.from_kg(kg)
@@ -456,7 +458,9 @@ def cmd_export(args):
     ext = "canvas" if fmt == "canvas" else fmt
     output = Path(args.output) if args.output else Path(args.input).with_suffix(f".{ext}")
 
-    if fmt == "graphml":
+    if fmt == "json":
+        export_json(graph, output)
+    elif fmt == "graphml":
         export_graphml(graph, output)
     elif fmt == "mermaid":
         output.write_text(export_mermaid(graph), encoding="utf-8")
@@ -466,12 +470,13 @@ def cmd_export(args):
         output.write_text(export_obsidian_canvas(graph), encoding="utf-8")
     else:
         console.print(f"[red]Unknown format: {fmt}[/red]")
-        return
+        return 1
 
     console.print(f"[green]Exported to {output}[/green]")
+    return 0
 
 
-def cmd_extract(args):
+def cmd_extract(args) -> int:
     """Extract a neighborhood subgraph around a root entity."""
     from ontograph.models import KnowledgeGraph
     from ontograph.graph import OntologyGraph
@@ -483,7 +488,7 @@ def cmd_extract(args):
         sub = graph.subgraph_neighborhood(args.root, depth=args.depth)
     except ValueError as e:
         console.print(f"[red]{e}[/red]")
-        return
+        return 1
 
     output = Path(args.output)
     sub_kg = sub.to_kg()
@@ -495,6 +500,7 @@ def cmd_extract(args):
         f"saved to {output}[/green]"
     )
     _print_summary(sub)
+    return 0
 
 
 def cmd_mcp_sync(args):
@@ -506,7 +512,12 @@ def cmd_mcp_sync(args):
     kg = KnowledgeGraph.from_json(Path(args.input).read_text(encoding="utf-8"))
     graph = OntologyGraph.from_kg(kg)
 
-    n = export_to_mcp(graph, prefix=args.prefix, append=not args.overwrite)
+    n = export_to_mcp(
+        graph,
+        prefix=args.prefix,
+        path=getattr(args, "path", None),
+        append=not args.overwrite,
+    )
     console.print(f"[green]Synced {n} records to MCP memory (prefix={args.prefix})[/green]")
 
 
@@ -521,7 +532,8 @@ def cmd_view(args):
     graph_path = Path(args.input)
 
     if getattr(args, "legacy_2d", False):
-        graph_data = graph_path.read_text(encoding="utf-8")
+        from ontograph.dashboard.force3d import safe_json_for_script
+        graph_data = safe_json_for_script(graph_path.read_text(encoding="utf-8"))
         template_path = Path(__file__).parent / "dashboard" / "cytoscape_viewer.html"
         template = template_path.read_text(encoding="utf-8")
         html = template.replace(
@@ -549,7 +561,7 @@ def cmd_view(args):
                       f"({output.stat().st_size/1024:.0f} KB)")
 
     if not args.no_open:
-        webbrowser.open(str(output.resolve()))
+        webbrowser.open(output.resolve().as_uri())
 
 
 def cmd_serve(args):
@@ -563,7 +575,7 @@ def cmd_serve(args):
         os.environ["ONTOGRAPH_SCHEMA"] = args.schema
 
     app_path = Path(__file__).parent / "dashboard" / "app.py"
-    subprocess.run(["streamlit", "run", str(app_path), "--server.port", str(args.port)])
+    subprocess.run([sys.executable, "-m", "streamlit", "run", str(app_path), "--server.port", str(args.port)])
 
 
 def cmd_causal_ingest(args):
@@ -867,38 +879,30 @@ def cmd_ground(args) -> int:
 
 def cmd_diff(args) -> int:
     """Compare two KGs and emit a markdown report of added/removed/changed (spec §5)."""
+    from ontograph.diff import diff_kgs
     from ontograph.models import KnowledgeGraph
 
     old_kg = KnowledgeGraph.from_json(Path(args.old).read_text(encoding="utf-8"))
     new_kg = KnowledgeGraph.from_json(Path(args.new).read_text(encoding="utf-8"))
+    diff = diff_kgs(old_kg, new_kg)
 
-    old_names = set(old_kg.entities)
-    new_names = set(new_kg.entities)
-    added_entities = sorted(new_names - old_names)
-    removed_entities = sorted(old_names - new_names)
-    kept_entities = sorted(old_names & new_names)
-
-    def _rel_key(r) -> tuple[str, str, str]:
-        return (r.source, r.target, r.relation_type)
-
-    old_rels = {_rel_key(r): r for r in old_kg.relations}
-    new_rels = {_rel_key(r): r for r in new_kg.relations}
-    added_rels = [new_rels[k] for k in sorted(new_rels.keys() - old_rels.keys())]
-    removed_rels = [old_rels[k] for k in sorted(old_rels.keys() - new_rels.keys())]
-
-    changed_type: list[tuple[str, str, str]] = []
-    for name in kept_entities:
-        o = old_kg.entities[name].entity_type
-        n = new_kg.entities[name].entity_type
-        if o != n:
-            changed_type.append((name, o, n))
+    added_entities = diff["entities"]["added"]
+    removed_entities = diff["entities"]["removed"]
+    changed_entities = diff["entities"]["changed"]
+    added_rels = diff["relations"]["added"]
+    removed_rels = diff["relations"]["removed"]
+    changed_rels = diff["relations"]["changed"]
 
     lines: list[str] = []
     lines.append(f"# KG diff: `{Path(args.old).name}` → `{Path(args.new).name}`\n")
 
-    if not (added_entities or removed_entities or added_rels or removed_rels or changed_type):
+    has_changes = any((
+        added_entities, removed_entities, changed_entities,
+        added_rels, removed_rels, changed_rels,
+    ))
+    if not has_changes:
         lines.append("_No changes — the two knowledge graphs are identical at the "
-                     "(name, entity_type) × (source, target, relation_type) level._\n")
+                     "(name, entity_type) × (source, target, relation_type, facets) level._\n")
     else:
         lines.append("## Entities\n")
         lines.append(f"- added: {len(added_entities)}\n")
@@ -907,24 +911,38 @@ def cmd_diff(args) -> int:
         lines.append(f"- removed: {len(removed_entities)}\n")
         for n in removed_entities:
             lines.append(f"  - `{n}` ({old_kg.entities[n].entity_type})\n")
-        if changed_type:
-            lines.append(f"- changed type: {len(changed_type)}\n")
-            for n, o, nn in changed_type:
-                lines.append(f"  - `{n}`: {o} → {nn}\n")
+        if changed_entities:
+            lines.append(f"- changed type: {len(changed_entities)}\n")
+            for entry in changed_entities:
+                o, nn = entry["fields"]["entity_type"]
+                lines.append(f"  - `{entry['name']}`: {o} → {nn}\n")
 
         lines.append("\n## Relations\n")
         lines.append(f"- added: {len(added_rels)}\n")
-        for r in added_rels:
+        for entry in added_rels:
+            r = entry["relation"]
             lines.append(f"  - `{r.source}` --[{r.relation_type}]--> `{r.target}`\n")
         lines.append(f"- removed: {len(removed_rels)}\n")
-        for r in removed_rels:
+        for entry in removed_rels:
+            r = entry["relation"]
             lines.append(f"  - `{r.source}` --[{r.relation_type}]--> `{r.target}`\n")
+        if changed_rels:
+            lines.append(f"- changed: {len(changed_rels)}\n")
+            for entry in changed_rels:
+                src, tgt, rtype = entry["key"]
+                deltas = ", ".join(
+                    f"{field}: {old_v} → {new_v}"
+                    for field, (old_v, new_v) in entry["fields"].items()
+                )
+                lines.append(
+                    f"  - `{src}` --[{rtype}]--> `{tgt}` ({deltas})\n"
+                )
 
     Path(args.report).write_text("".join(lines), encoding="utf-8")
     console.print(
         f"[green]Diff → {args.report}[/green] "
-        f"(entities: +{len(added_entities)}/-{len(removed_entities)} · "
-        f"relations: +{len(added_rels)}/-{len(removed_rels)})"
+        f"(entities: +{len(added_entities)}/-{len(removed_entities)}/~{len(changed_entities)} · "
+        f"relations: +{len(added_rels)}/-{len(removed_rels)}/~{len(changed_rels)})"
     )
     return 0
 
@@ -1340,13 +1358,14 @@ def main():
     # export
     p_export = sub.add_parser("export", help="Export graph to another format")
     p_export.add_argument("input", help="Graph JSON path")
-    p_export.add_argument("--format", "-f", choices=["graphml", "mermaid", "jsonld", "canvas"], required=True)
+    p_export.add_argument("--format", "-f", choices=["json", "graphml", "mermaid", "jsonld", "canvas"], required=True)
     p_export.add_argument("--output", "-o", help="Output path")
 
     # mcp-sync
     p_mcp = sub.add_parser("mcp-sync", help="Sync graph to MCP memory")
     p_mcp.add_argument("input", help="Graph JSON path")
     p_mcp.add_argument("--prefix", default="ontograph", help="Namespace prefix")
+    p_mcp.add_argument("--path", default=None, help="Output MCP memory JSONL path (defaults to $MEMORY_FILE_PATH)")
     p_mcp.add_argument("--overwrite", action="store_true", help="Overwrite instead of append")
 
     # view (3D force-graph HTML by default; --legacy-2d for Cytoscape.js)

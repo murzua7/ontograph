@@ -5,7 +5,8 @@ dist/
 build/
 .venv/
 .pytest_cache/
+.ruff_cache/
+.mypy_cache/
 .claude/
-*.json
-!schemas/*.yaml
-!tests/fixtures/ambiguity_gold.json
+/*.json
+!tests/fixtures/**

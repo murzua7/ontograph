@@ -7,6 +7,7 @@ Claude Code's memory server (~/.claude/memory/knowledge_graph.jsonl).
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 from ontograph.graph import OntologyGraph
@@ -15,10 +16,20 @@ from ontograph.models import KnowledgeGraph
 DEFAULT_JSONL_PATH = Path.home() / ".claude" / "memory" / "knowledge_graph.jsonl"
 
 
+def _resolve_mcp_path(path: Path | str | None) -> Path:
+    """Resolve MCP memory JSONL path: explicit > $MEMORY_FILE_PATH > default."""
+    if path is not None:
+        return Path(path)
+    env_path = os.environ.get("MEMORY_FILE_PATH")
+    if env_path:
+        return Path(env_path)
+    return DEFAULT_JSONL_PATH
+
+
 def export_to_mcp(
     graph: OntologyGraph,
     prefix: str = "ontograph",
-    path: Path | str = DEFAULT_JSONL_PATH,
+    path: Path | str | None = None,
     append: bool = True,
 ) -> int:
     """Export graph entities and relations to MCP memory JSONL format.
@@ -26,13 +37,14 @@ def export_to_mcp(
     Args:
         graph: OntologyGraph to export
         prefix: Namespace prefix for entity names (avoids collisions)
-        path: Path to knowledge_graph.jsonl
+        path: Path to knowledge_graph.jsonl (defaults to $MEMORY_FILE_PATH or DEFAULT_JSONL_PATH)
         append: If True, append to existing file; if False, overwrite
 
     Returns:
         Number of lines written
     """
-    path = Path(path)
+    resolved_path = _resolve_mcp_path(path)
+    resolved_path.parent.mkdir(parents=True, exist_ok=True)
     lines = []
 
     for name, entity in graph._entities.items():
@@ -55,7 +67,7 @@ def export_to_mcp(
         }))
 
     mode = "a" if append else "w"
-    with open(path, mode, encoding="utf-8") as f:
+    with open(resolved_path, mode, encoding="utf-8") as f:
         for line in lines:
             f.write(line + "\n")
 
@@ -64,27 +76,27 @@ def export_to_mcp(
 
 def import_from_mcp(
     prefix: str = "ontograph",
-    path: Path | str = DEFAULT_JSONL_PATH,
+    path: Path | str | None = None,
 ) -> KnowledgeGraph:
     """Import entities/relations from MCP memory JSONL, filtered by prefix.
 
     Args:
         prefix: Only import entities/relations with this namespace prefix
-        path: Path to knowledge_graph.jsonl
+        path: Path to knowledge_graph.jsonl (defaults to $MEMORY_FILE_PATH or DEFAULT_JSONL_PATH)
 
     Returns:
         KnowledgeGraph with imported data
     """
     from ontograph.models import Entity, Relation
 
-    path = Path(path)
-    if not path.exists():
+    resolved_path = _resolve_mcp_path(path)
+    if not resolved_path.exists():
         return KnowledgeGraph()
 
     kg = KnowledgeGraph()
     prefix_pattern = f"{prefix}:" if prefix else ""
 
-    with open(path, encoding="utf-8") as f:
+    with open(resolved_path, encoding="utf-8") as f:
         for line in f:
             line = line.strip()
             if not line:

@@ -24,37 +24,41 @@ class LLMResponse:
 
 
 def _extract_json(text: str) -> dict | list:
-    """Extract JSON from LLM response, handling markdown code blocks."""
-    # Try direct parse first
+    """Extract JSON from LLM response, handling markdown code blocks and braces inside strings."""
     text = text.strip()
     try:
-        return json.loads(text)
+        parsed = json.loads(text)
+        if isinstance(parsed, (dict, list)):
+            return parsed
     except json.JSONDecodeError:
         pass
 
     # Try extracting from ```json ... ``` blocks
-    match = re.search(r"```(?:json)?\s*\n(.*?)```", text, re.DOTALL)
-    if match:
+    for match in re.finditer(r"```(?:json)?\s*\n(.*?)```", text, re.DOTALL):
         try:
-            return json.loads(match.group(1).strip())
+            parsed = json.loads(match.group(1).strip())
+            if isinstance(parsed, (dict, list)):
+                return parsed
         except json.JSONDecodeError:
             pass
 
-    # Try finding first { ... } or [ ... ]
-    for start_char, end_char in [("{", "}"), ("[", "]")]:
-        start = text.find(start_char)
-        if start >= 0:
-            depth = 0
-            for i in range(start, len(text)):
-                if text[i] == start_char:
-                    depth += 1
-                elif text[i] == end_char:
-                    depth -= 1
-                if depth == 0:
-                    try:
-                        return json.loads(text[start:i + 1])
-                    except json.JSONDecodeError:
-                        break
+    # String-literal-aware scan using JSONDecoder.raw_decode from earliest { or [
+    decoder = json.JSONDecoder()
+    pos = 0
+    while pos < len(text):
+        next_obj = text.find("{", pos)
+        next_arr = text.find("[", pos)
+        candidates = [idx for idx in (next_obj, next_arr) if idx >= 0]
+        if not candidates:
+            break
+        start = min(candidates)
+        try:
+            parsed, _ = decoder.raw_decode(text, start)
+            if isinstance(parsed, (dict, list)):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+        pos = start + 1
 
     raise ValueError(f"Could not extract JSON from response: {text[:200]}...")
 
@@ -68,8 +72,10 @@ class LLMClient:
         model: str | None = None,
         base_url: str | None = None,
         api_key: str | None = None,
+        timeout: float = 120.0,
     ):
         self.mode = mode
+        self.timeout = timeout
         self._mock_responses: list[str] = []
         self._mock_index = 0
 
@@ -143,8 +149,7 @@ class LLMClient:
                 prompt_parts.append(m["content"])
         prompt = "\n\n".join(prompt_parts)
 
-        cmd = ["claude", "-p", "--output-format", "text",
-               "--dangerously-skip-permissions"]
+        cmd = ["claude", "-p", "--output-format", "text", "--tools", ""]
         if self.model:
             cmd.extend(["--model", self.model])
 
@@ -162,27 +167,25 @@ class LLMClient:
                 cmd,
                 input=prompt.encode("utf-8"),
                 capture_output=True,
-                timeout=120,
+                timeout=self.timeout,
                 env=env,
             )
             content = result.stdout.decode("utf-8", errors="replace").strip()
             if result.returncode != 0:
                 stderr_text = result.stderr.decode("utf-8", errors="replace")
                 stdout_text = result.stdout.decode("utf-8", errors="replace")
-                print(
-                    f"    [claude-code] rc={result.returncode} "
-                    f"stdout={stdout_text[:200]!r} stderr={stderr_text[:200]!r}",
-                    file=sys.stderr,
+                raise RuntimeError(
+                    f"[claude-code] CLI exited with code {result.returncode}: "
+                    f"stderr={stderr_text[:200]!r} stdout={stdout_text[:200]!r}"
                 )
-                content = '{"entities": [], "relations": []}'
-            elif not content:
-                content = '{"entities": [], "relations": []}'
-        except subprocess.TimeoutExpired:
-            print("    [claude-code] timeout", file=sys.stderr)
-            content = '{"entities": [], "relations": []}'
-        except FileNotFoundError:
-            print("    [claude-code] 'claude' CLI not found", file=sys.stderr)
-            content = '{"entities": [], "relations": []}'
+            if not content:
+                raise RuntimeError("[claude-code] CLI returned empty output")
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(
+                f"[claude-code] CLI timed out after {self.timeout}s"
+            ) from exc
+        except FileNotFoundError as exc:
+            raise RuntimeError("[claude-code] 'claude' CLI not found on PATH") from exc
 
         return LLMResponse(content=content, model=f"claude-code/{self.model or 'default'}")
 
@@ -190,9 +193,9 @@ class LLMClient:
         try:
             import anthropic
         except ImportError:
-            raise ImportError("Anthropic SDK required. Install with: uv add anthropic")
+            raise ImportError("Anthropic SDK required. Install with: uv sync --extra llm")
 
-        client = anthropic.Anthropic(api_key=self.api_key)
+        client = anthropic.Anthropic(api_key=self.api_key, timeout=self.timeout)
 
         # Convert to Anthropic format (separate system from user/assistant)
         system = ""
@@ -203,16 +206,27 @@ class LLMClient:
             else:
                 api_messages.append({"role": m["role"], "content": m["content"]})
 
-        response = client.messages.create(
-            model=self.model,
-            max_tokens=4096,
-            temperature=temperature,
-            system=system if system else anthropic.NOT_GIVEN,
-            messages=api_messages,
-        )
+        kwargs: dict[str, Any] = {
+            "model": self.model,
+            "max_tokens": 4096,
+            "temperature": temperature,
+            "messages": api_messages,
+        }
+        if system:
+            kwargs["system"] = system
+
+        response = client.messages.create(**kwargs)
+        text_parts = [
+            block.text
+            for block in response.content
+            if getattr(block, "type", "text") == "text"
+            and isinstance(getattr(block, "text", None), str)
+        ]
+        if not text_parts:
+            raise RuntimeError("Anthropic response contained no text blocks")
 
         return LLMResponse(
-            content=response.content[0].text,
+            content="\n".join(text_parts),
             model=self.model,
             usage={"input": response.usage.input_tokens, "output": response.usage.output_tokens},
         )
@@ -221,9 +235,9 @@ class LLMClient:
         try:
             from openai import OpenAI
         except ImportError:
-            raise ImportError("OpenAI SDK required. Install with: uv add openai")
+            raise ImportError("OpenAI SDK required. Install with: uv sync --extra llm")
 
-        client = OpenAI(base_url=self.base_url, api_key=self.api_key)
+        client = OpenAI(base_url=self.base_url, api_key=self.api_key, timeout=self.timeout)
 
         response = client.chat.completions.create(
             model=self.model,
@@ -231,6 +245,8 @@ class LLMClient:
             temperature=temperature,
         )
 
+        if not response.choices:
+            raise RuntimeError("OpenAI-compatible response contained no choices")
         choice = response.choices[0]
         usage = {}
         if response.usage:

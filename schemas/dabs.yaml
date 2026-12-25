@@ -224,7 +224,6 @@ validation:
   # Entities of these types are allowed to be abstract (no code anchor required).
   allow_abstract:
     - theory
-    - concept
   # Cycle policy: within_step cycles are a red flag (phase DAG); across_step cycles
   # are expected (feedback loops). The quality gate enforces these per-edge.
   cycle_policy:

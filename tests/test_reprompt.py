@@ -128,3 +128,73 @@ class TestTargetedReprompt:
         assert u["new_sign"] == "±"
         assert u["confidence"] == 0.7
         assert u["source"] == "a0" and u["target"] == "b0"
+
+    @pytest.mark.parametrize("bad_conf", ["NaN", "inf", "-inf", -0.1, 1.5, "not-a-num"])
+    def test_rejects_nan_nonfinite_and_out_of_range_confidence(self, bad_conf):
+        kg = _kg_with_unknowns("unknown")
+        client = LLMClient(mode="mock")
+        client.set_mock_responses([
+            json.dumps({"sign": "+", "confidence": bad_conf, "rationale": "suspect"}),
+        ])
+        report = targeted_reprompt_unknown_signs(kg, client, min_confidence=0.6)
+        assert report["n_updated"] == 0
+        assert kg.relations[0].sign == "unknown"
+        assert report["skipped"][0]["reason"].startswith("invalid_confidence:")
+
+    def test_skips_non_mechanism_edges(self):
+        kg = KnowledgeGraph()
+        kg.add_entity(Entity(name="a", entity_type="variable"))
+        kg.add_entity(Entity(name="b", entity_type="variable"))
+        kg.add_relation(Relation(
+            source="a", target="b", relation_type="executes_after",
+            sign="unknown", edge_class="structural",
+            provenance=[Provenance(document="d", passage="a runs before b")],
+        ))
+        kg.add_relation(Relation(
+            source="a", target="b", relation_type="asserts",
+            sign="unknown", edge_class="identity",
+            provenance=[Provenance(document="d", passage="a equals b")],
+        ))
+        client = LLMClient(mode="mock")
+        client.set_mock_responses(['{"sign": "+", "confidence": 0.99}'])
+        report = targeted_reprompt_unknown_signs(kg, client)
+        assert report["n_candidates"] == 0
+        assert report["n_updated"] == 0
+        assert all(r.sign == "unknown" for r in kg.relations)
+
+    def test_uses_first_non_empty_provenance_passage(self):
+        kg = KnowledgeGraph()
+        kg.add_entity(Entity(name="a", entity_type="variable"))
+        kg.add_entity(Entity(name="b", entity_type="variable"))
+        kg.add_relation(Relation(
+            source="a", target="b", relation_type="r",
+            sign="unknown", edge_class="mechanism",
+            provenance=[
+                Provenance(document="d", passage="   "),
+                Provenance(document="d", passage="a raises b directly."),
+            ],
+        ))
+        msgs = build_sign_reprompt_messages(kg.relations[0])
+        assert "a raises b directly." in msgs[1]["content"]
+
+        client = LLMClient(mode="mock")
+        client.set_mock_responses(['{"sign": "+", "confidence": 0.9}'])
+        report = targeted_reprompt_unknown_signs(kg, client)
+        assert report["n_updated"] == 1
+        assert kg.relations[0].sign == "+"
+
+    def test_max_calls_caps_llm_invocations(self):
+        kg = _kg_with_unknowns("unknown", "unknown", "unknown")
+        client = LLMClient(mode="mock")
+        client.set_mock_responses([
+            '{"sign": "+", "confidence": 0.9}',
+            '{"sign": "-", "confidence": 0.9}',
+            '{"sign": "+", "confidence": 0.9}',
+        ])
+        report = targeted_reprompt_unknown_signs(kg, client, max_calls=1)
+        assert report["n_candidates"] == 1
+        assert report["n_updated"] == 1
+        assert kg.relations[0].sign == "+"
+        assert kg.relations[1].sign == "unknown"
+        assert kg.relations[2].sign == "unknown"
+        assert sum(1 for s in report["skipped"] if s["reason"] == "max_calls_reached") == 2

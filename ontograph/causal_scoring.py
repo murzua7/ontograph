@@ -56,7 +56,13 @@ def external_validity_score(
 
     # Same country match
     if target_country and target_country.lower() in geo_entities:
-        score = 1.0 if target_decade else 0.80
+        if target_decade:
+            if not claim.temporal_scope or target_decade.lower() in claim.temporal_scope.lower():
+                score = 1.0
+            else:
+                score = 0.75
+        else:
+            score = 0.80
     elif scope == "global" or scope == "oecd":
         # Broad scope — decent applicability if same economy type
         if target_economy_type and target_economy_type.lower() in scope:

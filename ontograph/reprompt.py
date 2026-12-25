@@ -18,6 +18,7 @@ subscription.
 """
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from ontograph.llm_client import LLMClient
@@ -45,11 +46,18 @@ _USER_TEMPLATE = (
 )
 
 
+def _first_passage(relation: Relation) -> str:
+    """Return the first non-empty provenance passage on `relation`, or ''."""
+    for prov in relation.provenance or ():
+        passage = (getattr(prov, "passage", "") or "").strip()
+        if passage:
+            return passage
+    return ""
+
+
 def build_sign_reprompt_messages(relation: Relation) -> list[dict[str, str]]:
     """Build the per-relation LLM message list for the sign-reprompt pass."""
-    passage = ""
-    if relation.provenance:
-        passage = (relation.provenance[0].passage or "").strip()
+    passage = _first_passage(relation)
     user = _USER_TEMPLATE.format(
         source=relation.source,
         rel_type=relation.relation_type,
@@ -73,15 +81,23 @@ def targeted_reprompt_unknown_signs(
     client: LLMClient,
     *,
     min_confidence: float = 0.6,
+    max_calls: int | None = None,
 ) -> dict[str, Any]:
-    """Walk `kg`, re-prompting the LLM for each unknown-sign relation.
+    """Walk `kg`, re-prompting the LLM for each unknown-sign mechanism relation.
 
     Mutates `kg` in place (confident answers only). Returns a report
     listing every update and every skip with its reason. Relations
     without provenance are skipped with `reason="no_provenance"` because
     the whole point of this pass is *anchored* disambiguation — without
     a passage the re-prompt is just the original extraction, retried.
+    Non-mechanism edges (structural, identity, parameter, abstract) are
+    ignored. Optional `max_calls` caps the number of LLM invocations.
     """
+    if not math.isfinite(min_confidence) or not (0.0 <= min_confidence <= 1.0):
+        raise ValueError(f"min_confidence must be finite in [0.0, 1.0], got {min_confidence!r}")
+    if max_calls is not None and max_calls < 0:
+        raise ValueError(f"max_calls must be non-negative, got {max_calls!r}")
+
     updates: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     n_candidates = 0
@@ -89,15 +105,23 @@ def targeted_reprompt_unknown_signs(
     for r in kg.relations:
         if r.sign != "unknown":
             continue
-        passage = ""
-        if r.provenance:
-            passage = (r.provenance[0].passage or "").strip()
+        if r.edge_class != "mechanism":
+            continue
+        passage = _first_passage(r)
         if not passage:
             skipped.append({
                 "source": r.source,
                 "target": r.target,
                 "relation_type": r.relation_type,
                 "reason": "no_provenance",
+            })
+            continue
+        if max_calls is not None and n_candidates >= max_calls:
+            skipped.append({
+                "source": r.source,
+                "target": r.target,
+                "relation_type": r.relation_type,
+                "reason": "max_calls_reached",
             })
             continue
         n_candidates += 1
@@ -124,10 +148,20 @@ def targeted_reprompt_unknown_signs(
             continue
 
         new_sign = _coerce_sign(payload.get("sign"))
+        raw_conf = payload.get("confidence", 0.0)
         try:
-            conf = float(payload.get("confidence", 0.0))
+            conf = float(raw_conf)
         except (TypeError, ValueError):
-            conf = 0.0
+            conf = math.nan
+
+        if not math.isfinite(conf) or conf < 0.0 or conf > 1.0:
+            skipped.append({
+                "source": r.source,
+                "target": r.target,
+                "relation_type": r.relation_type,
+                "reason": f"invalid_confidence: {raw_conf!r}",
+            })
+            continue
 
         if new_sign == "unknown" or conf < min_confidence:
             skipped.append({

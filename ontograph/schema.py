@@ -57,6 +57,8 @@ class OntologySchema:
     def validate_relation(self, source_type: str, rel_type: str, target_type: str) -> bool:
         if rel_type not in self.relation_types:
             return False
+        if source_type not in self.entity_types or target_type not in self.entity_types:
+            return False
         rdef = self.relation_types[rel_type]
         if rdef.domain and source_type not in rdef.domain:
             return False
@@ -65,18 +67,36 @@ class OntologySchema:
         return True
 
 
-def _resolve_schema_path(name_or_path: str) -> Path:
+def _resolve_schema_path(name_or_path: str, *, parent_dir: Path | None = None) -> Path:
     """Resolve a schema reference to an absolute path.
 
-    Order: existing path on disk → SCHEMAS_DIR/<name>.yaml. Raises FileNotFoundError otherwise.
+    Order:
+    1. Relative to `parent_dir` (for `extends:` references) when not absolute
+    2. Existing file path on disk
+    3. Preset `SCHEMAS_DIR/<name>.yaml`
+    Raises FileNotFoundError otherwise.
     """
     path = Path(name_or_path)
-    if path.exists():
+    tried: list[Path] = []
+    if parent_dir is not None and not path.is_absolute():
+        rel = parent_dir / path
+        tried.append(rel)
+        if rel.is_file():
+            return rel.resolve()
+        if not path.suffix:
+            rel_yaml = parent_dir / f"{name_or_path}.yaml"
+            tried.append(rel_yaml)
+            if rel_yaml.is_file():
+                return rel_yaml.resolve()
+    tried.append(path)
+    if path.is_file():
         return path.resolve()
     preset = SCHEMAS_DIR / f"{name_or_path}.yaml"
-    if preset.exists():
+    tried.append(preset)
+    if preset.is_file():
         return preset.resolve()
-    raise FileNotFoundError(f"Schema not found: {name_or_path} (tried {path}, {preset})")
+    tried_str = ", ".join(str(p) for p in tried)
+    raise FileNotFoundError(f"Schema not found: {name_or_path} (tried {tried_str})")
 
 
 def _merge_raw(parent: dict, child: dict) -> dict:
@@ -126,7 +146,7 @@ def _load_raw(path: Path, visited: frozenset[Path]) -> dict:
     if path in visited:
         raise ValueError(f"Cycle detected in schema extends chain: {path} already visited")
     visited = visited | {path}
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         raw = yaml.safe_load(f) or {}
     parent_ref = raw.pop("extends", None)
     if parent_ref is None:
@@ -135,10 +155,10 @@ def _load_raw(path: Path, visited: frozenset[Path]) -> dict:
         # Multi-inheritance: merge parents left-to-right, then child overrides.
         merged_parents: dict = {}
         for ref in parent_ref:
-            parent_path = _resolve_schema_path(str(ref))
+            parent_path = _resolve_schema_path(str(ref), parent_dir=path.parent)
             merged_parents = _merge_raw(merged_parents, _load_raw(parent_path, visited))
         return _merge_raw(merged_parents, raw)
-    parent_path = _resolve_schema_path(str(parent_ref))
+    parent_path = _resolve_schema_path(str(parent_ref), parent_dir=path.parent)
     parent_raw = _load_raw(parent_path, visited)
     return _merge_raw(parent_raw, raw)
 

@@ -101,6 +101,14 @@ def add_time(base: str, lag: str) -> str:
 # Direction propagation
 # ---------------------------------------------------------------------------
 
+_SIGNED_DIRECTIONS = frozenset(("positive", "negative"))
+
+_RANGE_PATTERN = re.compile(
+    r"^\s*([+-]?\d+(?:\.\d+)?)\s*%?\s*(?:-|to|\.\.)\s*([+-]?\d+(?:\.\d+)?)\s*%?\s*$",
+    re.IGNORECASE,
+)
+
+
 def propagate_direction(
     incoming: str,
     mechanism_direction: str,
@@ -108,12 +116,17 @@ def propagate_direction(
     """Propagate directional sign through a mechanism.
 
     Same sign → positive compound; opposite → negative.
-    Ambiguous or state_dependent contaminates the result.
+    Conflicted, ambiguous, state_dependent, or unrecognised inputs
+    never silently fall through or cancel into a definite sign.
     """
+    if incoming == "conflicted" or mechanism_direction == "conflicted":
+        return "conflicted"
     if incoming == "ambiguous" or mechanism_direction == "ambiguous":
         return "ambiguous"
     if incoming == "state_dependent" or mechanism_direction == "state_dependent":
         return "state_dependent"
+    if incoming not in _SIGNED_DIRECTIONS or mechanism_direction not in _SIGNED_DIRECTIONS:
+        return "ambiguous"
     if incoming == mechanism_direction:
         return "positive"
     return "negative"
@@ -152,10 +165,10 @@ def _evaluate_condition(
         return value_str == threshold
 
     if op == "in_range":
-        parts = threshold.split("-")
-        if len(parts) == 2:
+        m = _RANGE_PATTERN.match(threshold)
+        if m:
             try:
-                lo, hi = float(parts[0].rstrip("%")), float(parts[1].rstrip("%"))
+                lo, hi = float(m.group(1)), float(m.group(2))
                 return lo <= value <= hi
             except ValueError:
                 pass
@@ -196,6 +209,8 @@ def run_cascade(
     shock: Shock,
     min_confidence: float = 0.15,
     max_depth: int = 6,
+    initial_confidence: float = 1.0,
+    max_expansions: int = 10000,
 ) -> dict[str, CascadeEffect]:
     """Max-confidence priority traversal.
 
@@ -209,11 +224,15 @@ def run_cascade(
     # Priority queue: (-confidence, counter, entity, path, direction, t_min, t_max)
     # Counter breaks ties to avoid comparing non-comparable types
     counter = 0
-    pq: list[tuple] = [(-1.0, counter, shock.entity, [shock.entity],
+    expansions = 0
+    pq: list[tuple] = [(-float(initial_confidence), counter, shock.entity, [shock.entity],
                          shock.direction, "immediate", "immediate")]
 
     while pq:
+        if expansions >= max_expansions:
+            break
         neg_conf, _, current, path, direction, t_min, t_max = heapq.heappop(pq)
+        expansions += 1
         current_confidence = -neg_conf
 
         if len(path) > max_depth + 1:
@@ -244,7 +263,7 @@ def run_cascade(
                 eff.causal_path = list(path)
             # Detect direction conflict
             dirs = set(eff.incoming_directions.keys()) - {"ambiguous", "state_dependent"}
-            if len(dirs) > 1:
+            if "conflicted" in dirs or len(dirs) > 1:
                 eff.direction = "conflicted"
             # Widen time horizon
             eff.time_horizon_min = min_time(eff.time_horizon_min, t_min)
@@ -263,7 +282,10 @@ def run_cascade(
 
                 next_direction = propagate_direction(direction, mechanism.direction)
                 next_t_min = add_time(t_min, mechanism.time_lag_min or "immediate")
-                next_t_max = add_time(t_max, mechanism.time_lag_max or t_max)
+                next_t_max = add_time(
+                    t_max,
+                    mechanism.time_lag_max or mechanism.time_lag_min or "immediate",
+                )
 
                 if claim.target not in path:
                     counter += 1
@@ -297,7 +319,7 @@ def _merge_effects(existing: CascadeEffect, new: CascadeEffect) -> None:
         existing.confidence = new.confidence
         existing.causal_path = new.causal_path
     dirs = set(existing.incoming_directions.keys()) - {"ambiguous", "state_dependent"}
-    if len(dirs) > 1:
+    if "conflicted" in dirs or len(dirs) > 1:
         existing.direction = "conflicted"
     existing.time_horizon_min = min_time(existing.time_horizon_min, new.time_horizon_min)
     existing.time_horizon_max = max_time(existing.time_horizon_max, new.time_horizon_max)
@@ -310,49 +332,73 @@ def run_cascade_with_feedback(
     min_confidence: float = 0.15,
     max_depth: int = 6,
     feedback_decay: float = 0.7,
+    max_expansions: int = 10000,
 ) -> list[dict[str, CascadeEffect]]:
     """Multi-pass cascade for feedback loops.
 
-    Iteration 0: Direct shock propagation
-    Iteration k>0: Effects from iteration k-1 become new shocks,
-    with confidence multiplied by feedback_decay^k.
+    Iteration 0: Direct shock propagation from ``initial_confidence=1.0``.
+    Iteration k>0: Downstream effects from iteration k-1 become new shocks
+    starting at ``prior_confidence * feedback_decay`` (never resetting to 1.0)
+    so confidence propagates monotonically without inflation, and the initial
+    shock entity is not re-shocked unless reached through a real cycle.
 
     Returns a list of dicts, one per iteration.
     """
     all_iterations: list[dict[str, CascadeEffect]] = []
-    current_shocks = [shock]
+    current_shocks: list[tuple[Shock, float]] = [(shock, 1.0)]
 
     for iteration in range(n_iterations):
         iteration_effects: dict[str, CascadeEffect] = {}
 
-        for s in current_shocks:
+        for s, start_conf in current_shocks:
             effects = run_cascade(
-                graph, s, min_confidence=min_confidence, max_depth=max_depth,
+                graph,
+                s,
+                min_confidence=min_confidence,
+                max_depth=max_depth,
+                initial_confidence=start_conf,
+                max_expansions=max_expansions,
             )
             for entity, eff in effects.items():
-                if iteration > 0:
-                    eff.confidence *= feedback_decay ** iteration
+                # On feedback iterations, exclude the zero-hop self-entry of the
+                # feedback seed so only edges actually traversed contribute.
+                if iteration > 0 and entity == s.entity and all(
+                    len(p) <= 1 for p in eff.all_paths
+                ):
+                    continue
                 if entity in iteration_effects:
                     _merge_effects(iteration_effects[entity], eff)
                 else:
                     iteration_effects[entity] = eff
 
+        if iteration > 0 and not iteration_effects:
+            break
+
         all_iterations.append(iteration_effects)
 
-        # Convert significant effects into new shocks for next iteration
+        # Convert significant downstream effects into new shocks for next iteration.
+        # Do not re-shock the original shock.entity unless it was reached via a real
+        # cycle (a multi-hop path).
         current_shocks = [
-            Shock(
-                entity=entity,
-                shock_type="cascade_feedback",
-                description=f"Feedback from {eff.causal_path}",
-                direction=eff.direction if eff.direction in ("positive", "negative") else "negative",
-                magnitude_qualitative="derived",
-                counterfactual="vs no-feedback baseline",
-                regime_context=shock.regime_context,
+            (
+                Shock(
+                    entity=entity,
+                    shock_type="cascade_feedback",
+                    description=f"Feedback from {eff.causal_path}",
+                    direction=eff.direction,
+                    magnitude_qualitative="derived",
+                    counterfactual="vs no-feedback baseline",
+                    regime_context=shock.regime_context,
+                ),
+                eff.confidence * feedback_decay,
             )
             for entity, eff in iteration_effects.items()
             if eff.confidence >= min_confidence * 2
-            and eff.direction not in ("ambiguous", "conflicted", "state_dependent")
+            and eff.direction in _SIGNED_DIRECTIONS
+            and not (
+                entity == shock.entity
+                and all(len(p) <= 1 for p in eff.all_paths)
+            )
         ]
 
         if not current_shocks:

@@ -19,7 +19,7 @@ Pass fusion_log=[] to collect one FusionEvent per absorbed entity:
 
 Type discipline: no stage ever fuses entities of different entity_type.
 Cross-type same-normalized pairs are documented, not fused
-(see schemas/canonical_entities.yaml, status=type-split).
+(see vocab/canonical_entities.yaml, status=type-split).
 
 Optionally uses LLM for disambiguation of ambiguous fuzzy matches.
 """
@@ -29,6 +29,8 @@ from __future__ import annotations
 import re
 from difflib import SequenceMatcher
 from pathlib import Path
+
+import yaml
 
 from ontograph.models import Entity, Relation, KnowledgeGraph
 
@@ -55,29 +57,25 @@ def normalize_label(name: str) -> str:
 
 
 def load_canonical_aliases(path: str | Path) -> dict[str, str]:
-    """Load schemas/canonical_entities.yaml alias assertions.
+    """Load vocab/canonical_entities.yaml alias assertions.
 
     Returns {alias_literal_lower: canonical_literal}. Only hand-reviewed
     `aliases:` entries are loaded; `members:` spelling variants are NOT
     auto-fused (they are cross-graph variants documented for authors).
-    Minimal YAML parsing (no dependency): reads `canonical:` once per
-    group and dash-prefixed items under `aliases:`.
     """
+    with open(Path(path), encoding="utf-8") as f:
+        data = yaml.safe_load(f) or {}
     aliases: dict[str, str] = {}
-    canonical: str | None = None
-    in_aliases = False
-    for raw in Path(path).read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if line.startswith("- key:") or line.startswith("groups:") or line.startswith("version:"):
-            in_aliases = False
-        elif line.startswith("canonical:"):
-            canonical = line.split("canonical:", 1)[1].strip()
-            in_aliases = False
-        elif line.startswith("aliases:"):
-            # `aliases: []` (inline empty) asserts nothing.
-            in_aliases = line == "aliases:"
-        elif in_aliases and line.startswith("- ") and canonical:
-            aliases[line[2:].strip().lower()] = canonical
+    for group in data.get("groups") or []:
+        if not isinstance(group, dict):
+            continue
+        canonical = group.get("canonical")
+        if not canonical or not isinstance(canonical, str):
+            continue
+        canonical = canonical.strip()
+        for alias in group.get("aliases") or []:
+            if isinstance(alias, str) and alias.strip():
+                aliases[alias.strip().lower()] = canonical
     return aliases
 
 
@@ -87,7 +85,31 @@ def _similarity(a: str, b: str) -> float:
 
 
 def _merge_entities(primary: Entity, secondary: Entity) -> Entity:
-    """Merge secondary into primary, keeping primary's name."""
+    """Merge secondary into primary, keeping primary's name and preserving discipline-v1 fields."""
+    code_anchors = list(primary.code_anchors)
+    seen_codes = {(a.repo, a.path, a.line, a.symbol) for a in code_anchors}
+    for a in secondary.code_anchors:
+        key = (a.repo, a.path, a.line, a.symbol)
+        if key not in seen_codes:
+            code_anchors.append(a)
+            seen_codes.add(key)
+
+    citation_anchors = list(primary.citation_anchors)
+    seen_cites = {(c.key, c.pages) for c in citation_anchors}
+    for c in secondary.citation_anchors:
+        key = (c.key, c.pages)
+        if key not in seen_cites:
+            citation_anchors.append(c)
+            seen_cites.add(key)
+
+    doc_anchors = list(primary.doc_anchors)
+    seen_docs = {(d.document, d.char_start, d.char_end, d.line) for d in doc_anchors}
+    for d in secondary.doc_anchors:
+        key = (d.document, d.char_start, d.char_end, d.line)
+        if key not in seen_docs:
+            doc_anchors.append(d)
+            seen_docs.add(key)
+
     return Entity(
         name=primary.name,
         entity_type=primary.entity_type,
@@ -100,6 +122,12 @@ def _merge_entities(primary: Entity, secondary: Entity) -> Entity:
         observations=sorted(set(primary.observations + secondary.observations)),
         provenance=primary.provenance + secondary.provenance,
         metadata={**secondary.metadata, **primary.metadata},
+        code_anchors=code_anchors,
+        citation_anchors=citation_anchors,
+        doc_anchors=doc_anchors,
+        abstract=primary.abstract or secondary.abstract,
+        abstract_rationale=primary.abstract_rationale or secondary.abstract_rationale,
+        confidence=max(primary.confidence, secondary.confidence),
     )
 
 
@@ -189,24 +217,25 @@ def resolve_entities(
                     matched = True
                     break
 
-            # Stage 3b: Alias match via entity alias lists
-            existing_aliases = {a.lower() for a in existing.aliases}
-            if entity.name.lower() in existing_aliases:
-                resolved[i] = _merge_entities(existing, entity)
-                rename_map[entity.name] = existing.name
-                _record(fusion_log, "alias", existing, entity)
-                matched = True
-                break
-            entity_aliases = {a.lower() for a in entity.aliases}
-            if existing.name.lower() in entity_aliases:
-                resolved[i] = _merge_entities(existing, entity)
-                rename_map[entity.name] = existing.name
-                _record(fusion_log, "alias", existing, entity)
-                matched = True
-                break
-
-            # Stage 4: Fuzzy match (same type required)
+            # Stage 3b: Alias match via entity alias lists (same type only)
             if same_type:
+                existing_aliases = {a.lower() for a in existing.aliases}
+                if entity.name.lower() in existing_aliases:
+                    resolved[i] = _merge_entities(existing, entity)
+                    rename_map[entity.name] = existing.name
+                    _record(fusion_log, "alias", existing, entity)
+                    matched = True
+                    break
+                entity_aliases = {a.lower() for a in entity.aliases}
+                if existing.name.lower() in entity_aliases:
+                    resolved[i] = _merge_entities(existing, entity)
+                    rename_map[entity.name] = existing.name
+                    _record(fusion_log, "alias", existing, entity)
+                    matched = True
+                    break
+
+            # Stage 4: Fuzzy match (same type required; skipped when threshold >= 1.0)
+            if same_type and threshold < 1.0:
                 sim = _similarity(entity.name, existing.name)
                 if sim >= threshold:
                     resolved[i] = _merge_entities(existing, entity)
@@ -223,6 +252,12 @@ def resolve_entities(
                 observations=list(entity.observations),
                 provenance=list(entity.provenance),
                 metadata=dict(entity.metadata),
+                code_anchors=list(entity.code_anchors),
+                citation_anchors=list(entity.citation_anchors),
+                doc_anchors=list(entity.doc_anchors),
+                abstract=entity.abstract,
+                abstract_rationale=entity.abstract_rationale,
+                confidence=entity.confidence,
             ))
 
     return resolved, rename_map
@@ -247,10 +282,12 @@ def resolve_relations(
     for rel in relations:
         source = rename_map.get(rel.source, rel.source)
         target = rename_map.get(rel.target, rel.target)
-        if source == target:
+        # Drop degenerate self-loops introduced when two distinct aliases fuse,
+        # while preserving genuine input self-loops (e.g., persistence edges).
+        if source == target and rel.source != rel.target:
             continue
 
-        key = (source, target, rel.relation_type, rel.sign)
+        key = (source, target, rel.relation_type, rel.sign, rel.lag, rel.edge_class)
         if key in seen:
             prev = updated[seen[key]]
             have = {(p.document, p.section, p.passage) for p in prev.provenance}
@@ -259,6 +296,8 @@ def resolve_relations(
                     prev.provenance.append(p)
                     have.add((p.document, p.section, p.passage))
             prev.confidence = max(prev.confidence, rel.confidence)
+            for mk, mv in rel.metadata.items():
+                prev.metadata.setdefault(mk, mv)
             for c in rel.conditional_on:
                 if c not in prev.conditional_on:
                     prev.conditional_on.append(c)

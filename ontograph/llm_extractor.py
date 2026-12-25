@@ -14,11 +14,14 @@ Schema-free mode (--schema-free):
 from __future__ import annotations
 
 import json
+import logging
 from collections import Counter
 from ontograph.models import DocAnchor, Entity, Relation, Provenance
 from ontograph.schema import OntologySchema
 from ontograph.parsers import ParsedDocument, Section
 from ontograph.llm_client import LLMClient
+
+logger = logging.getLogger(__name__)
 
 
 def _locate_passage(section: Section, passage: str) -> tuple[int, int, int | None]:
@@ -31,10 +34,13 @@ def _locate_passage(section: Section, passage: str) -> tuple[int, int, int | Non
 
     The returned char offsets are document-level (section.char_offset +
     local offset), so the anchor works against ParsedDocument.full_text.
+    `char_end - char_start` always matches the exact matched substring length
+    (including when falling back to the 80-char prefix).
     """
     if not passage:
         return (-1, -1, None)
     idx = section.text.find(passage)
+    matched_len = len(passage)
     if idx < 0:
         # Try first 80 chars — LLM often returns a slightly-trimmed quote.
         head = passage[:80]
@@ -43,11 +49,12 @@ def _locate_passage(section: Section, passage: str) -> tuple[int, int, int | Non
         idx = section.text.find(head)
         if idx < 0:
             return (-1, -1, None)
+        matched_len = len(head)
     base = section.char_offset if section.char_offset >= 0 else -1
     if base < 0:
         return (-1, -1, None)
     char_start = base + idx
-    char_end = char_start + len(passage)
+    char_end = char_start + matched_len
     # Line count: section start line + newlines before `idx` in section.text.
     line: int | None = None
     if section.line is not None:
@@ -171,20 +178,33 @@ def _format_entity_list(entities: list[Entity]) -> str:
 
 def _chunk_text(text: str, max_chars: int = 2500, overlap: int = 500) -> list[str]:
     """Split text into overlapping chunks for LLM context window."""
+    if max_chars <= 0:
+        raise ValueError(f"max_chars must be positive, got {max_chars}")
+    if overlap < 0:
+        raise ValueError(f"overlap must be non-negative, got {overlap}")
     if len(text) <= max_chars:
         return [text]
+
+    # Clamp overlap below half a chunk so sentence-boundary breaks past
+    # `start + max_chars // 2` always advance strictly forward.
+    effective_overlap = min(overlap, max(0, max_chars // 2 - 1)) if max_chars > 1 else 0
 
     chunks = []
     start = 0
     while start < len(text):
-        end = start + max_chars
+        end = min(start + max_chars, len(text))
         # Try to break at sentence boundary
         if end < len(text):
             last_period = text.rfind(".", start, end)
             if last_period > start + max_chars // 2:
                 end = last_period + 1
         chunks.append(text[start:end])
-        start = end - overlap
+        if end >= len(text):
+            break
+        next_start = end - effective_overlap
+        if next_start <= start:
+            next_start = end
+        start = next_start
 
     return chunks
 
@@ -198,12 +218,13 @@ def _extract_entities_from_section(
     section: Section,
     doc_name: str,
     schema: OntologySchema,
+    error_counts: dict[str, int] | None = None,
 ) -> list[Entity]:
     """Extract entities from a single section using LLM."""
     entities = []
     chunks = _chunk_text(section.text)
 
-    for chunk in chunks:
+    for chunk_idx, chunk in enumerate(chunks):
         prompt = ENTITY_PROMPT.format(
             schema_types=_format_entity_types(schema),
             document_name=doc_name,
@@ -218,16 +239,33 @@ def _extract_entities_from_section(
 
         try:
             result = client.chat_json(messages)
-        except (ValueError, Exception) as e:
-            continue  # skip on parse error
+        except (ValueError, json.JSONDecodeError) as exc:
+            logger.warning(
+                "Entity extraction JSON parse failed for %s [%s] chunk %d: %s",
+                doc_name, section.heading, chunk_idx, exc,
+            )
+            if error_counts is not None:
+                error_counts["entity_parse_errors"] = error_counts.get("entity_parse_errors", 0) + 1
+            continue
+
+        if not isinstance(result, dict):
+            logger.warning(
+                "Entity extraction returned non-object JSON (%s) for %s [%s] chunk %d",
+                type(result).__name__, doc_name, section.heading, chunk_idx,
+            )
+            if error_counts is not None:
+                error_counts["entity_parse_errors"] = error_counts.get("entity_parse_errors", 0) + 1
+            continue
 
         for edata in result.get("entities", []):
-            name = edata.get("name", "").strip()
-            etype = edata.get("type", "").strip()
+            if not isinstance(edata, dict):
+                continue
+            name = (edata.get("name") or "").strip() if isinstance(edata.get("name"), str) else ""
+            etype = (edata.get("type") or "").strip() if isinstance(edata.get("type"), str) else ""
             if not name or not etype:
                 continue
             # Validate type against schema
-            if not schema.validate_entity_type(etype):
+            if schema.entity_types and not schema.validate_entity_type(etype):
                 # Try to find closest match
                 for st in schema.entity_type_names:
                     if etype.lower() in st.lower() or st.lower() in etype.lower():
@@ -237,6 +275,8 @@ def _extract_entities_from_section(
                     etype = schema.entity_type_names[0]
 
             raw_passage = edata.get("passage", "")
+            if not isinstance(raw_passage, str):
+                raw_passage = ""
             passage = raw_passage[:300]
             prov = Provenance(
                 document=doc_name,
@@ -245,15 +285,16 @@ def _extract_entities_from_section(
                 passage=passage,
             )
             doc_anchors: list[DocAnchor] = []
-            cs, ce, ln = _locate_passage(section, raw_passage)
+            cs, ce, ln = _locate_passage(section, passage)
             if cs >= 0:
+                anchor_passage = passage[: ce - cs]
                 doc_anchors.append(DocAnchor(
                     document=doc_name,
                     char_start=cs,
                     char_end=ce,
                     line=ln,
                     section=section.heading,
-                    passage=passage,
+                    passage=anchor_passage,
                 ))
 
             entities.append(Entity(
@@ -278,16 +319,17 @@ def _extract_relations_from_section(
     doc_name: str,
     entities: list[Entity],
     schema: OntologySchema,
+    error_counts: dict[str, int] | None = None,
 ) -> list[Relation]:
     """Extract relations between known entities from a section."""
-    if not entities:
+    if not entities or not schema.relation_types:
         return []
 
     relations = []
-    entity_names = {e.name for e in entities}
+    entity_lookup = {e.name.lower(): e.name for e in entities}
     chunks = _chunk_text(section.text)
 
-    for chunk in chunks:
+    for chunk_idx, chunk in enumerate(chunks):
         prompt = RELATION_PROMPT.format(
             entity_list=_format_entity_list(entities),
             schema_relations=_format_relation_types(schema),
@@ -303,33 +345,73 @@ def _extract_relations_from_section(
 
         try:
             result = client.chat_json(messages)
-        except (ValueError, Exception):
+        except (ValueError, json.JSONDecodeError) as exc:
+            logger.warning(
+                "Relation extraction JSON parse failed for %s [%s] chunk %d: %s",
+                doc_name, section.heading, chunk_idx, exc,
+            )
+            if error_counts is not None:
+                error_counts["relation_parse_errors"] = error_counts.get("relation_parse_errors", 0) + 1
+            continue
+
+        if not isinstance(result, dict):
+            logger.warning(
+                "Relation extraction returned non-object JSON (%s) for %s [%s] chunk %d",
+                type(result).__name__, doc_name, section.heading, chunk_idx,
+            )
+            if error_counts is not None:
+                error_counts["relation_parse_errors"] = error_counts.get("relation_parse_errors", 0) + 1
             continue
 
         for rdata in result.get("relations", []):
-            source = rdata.get("source", "").strip()
-            target = rdata.get("target", "").strip()
-            rtype = rdata.get("type", "").strip()
-
-            # Validate: source and target must be known entities
-            if source not in entity_names or target not in entity_names:
+            if not isinstance(rdata, dict):
                 continue
-            if source == target:
+            raw_source = rdata.get("source")
+            raw_target = rdata.get("target")
+            raw_rtype = rdata.get("type")
+            if not isinstance(raw_source, str) or not isinstance(raw_target, str):
+                continue
+            source = entity_lookup.get(raw_source.strip().lower())
+            target = entity_lookup.get(raw_target.strip().lower())
+            rtype = raw_rtype.strip() if isinstance(raw_rtype, str) else ""
+
+            # Validate: source and target must be known entities (case-insensitive)
+            if not source or not target or source == target:
                 continue
             if rtype not in schema.relation_types:
                 # Find closest
                 for rt in schema.relation_type_names:
-                    if rtype.lower() in rt.lower() or rt.lower() in rtype.lower():
+                    if rtype and (rtype.lower() in rt.lower() or rt.lower() in rtype.lower()):
                         rtype = rt
                         break
                 else:
                     rtype = schema.relation_type_names[0]
 
+            rdef = schema.relation_types.get(rtype)
+            sign = _coerce_sign(rdata.get("sign"))
+            if sign == "unknown" and rdef is not None and rdef.default_sign != "unknown":
+                sign = rdef.default_sign
+            lag = _coerce_lag(rdata.get("lag"))
+            if lag == "unknown" and rdef is not None and rdef.default_lag != "unknown":
+                lag = rdef.default_lag
+            form = _coerce_form(rdata.get("form"))
+            if form == "unknown" and rdef is not None and rdef.default_form != "unknown":
+                form = rdef.default_form
+
+            raw_ec = rdata.get("edge_class")
+            if isinstance(raw_ec, str) and raw_ec.strip().lower() in _VALID_EDGE_CLASS:
+                edge_class = raw_ec.strip().lower()
+            elif rdef is not None and rdef.default_edge_class in _VALID_EDGE_CLASS:
+                edge_class = rdef.default_edge_class
+            else:
+                edge_class = "mechanism"
+
+            raw_passage = rdata.get("passage", "")
             prov = Provenance(
                 document=doc_name,
                 section=section.heading,
                 page=section.page,
-                passage=rdata.get("passage", "")[:300],
+                passage=(raw_passage if isinstance(raw_passage, str) else "")[:300],
             )
 
             relations.append(Relation(
@@ -338,11 +420,11 @@ def _extract_relations_from_section(
                 relation_type=rtype,
                 weight=float(rdata.get("confidence", 0.8)),
                 provenance=[prov],
-                sign=_coerce_sign(rdata.get("sign")),
-                lag=_coerce_lag(rdata.get("lag")),
-                form=_coerce_form(rdata.get("form")),
-                edge_class=_coerce_edge_class(rdata.get("edge_class")),
-                conditional_on=_coerce_conditional_on(rdata.get("conditional_on"), entity_names),
+                sign=sign,
+                lag=lag,
+                form=form,
+                edge_class=edge_class,
+                conditional_on=_coerce_conditional_on(rdata.get("conditional_on"), entity_lookup),
                 confidence=float(rdata.get("confidence", 1.0)),
             ))
 
@@ -404,10 +486,25 @@ def _coerce_edge_class(raw) -> str:
     return "mechanism"
 
 
-def _coerce_conditional_on(raw, entity_names: set[str]) -> list[str]:
+def _coerce_conditional_on(raw, entity_names: dict[str, str] | set[str]) -> list[str]:
     if not isinstance(raw, list):
         return []
-    return [x for x in raw if isinstance(x, str) and x in entity_names]
+    if isinstance(entity_names, dict):
+        out: list[str] = []
+        for x in raw:
+            if isinstance(x, str):
+                canon = entity_names.get(x.strip().lower())
+                if canon:
+                    out.append(canon)
+        return out
+    lookup = {n.lower(): n for n in entity_names}
+    out = []
+    for x in raw:
+        if isinstance(x, str):
+            canon = lookup.get(x.strip().lower())
+            if canon:
+                out.append(canon)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -453,6 +550,8 @@ def llm_extract_from_document(
     doc: ParsedDocument,
     schema: OntologySchema,
     client: LLMClient | None = None,
+    *,
+    error_counts: dict[str, int] | None = None,
 ) -> tuple[list[Entity], list[Relation]]:
     """Two-pass LLM extraction: entities first, then grounded relations.
 
@@ -460,6 +559,7 @@ def llm_extract_from_document(
         doc: Parsed document with sections
         schema: Ontology schema defining entity/relation types
         client: LLM client (defaults to Anthropic if not provided)
+        error_counts: Optional dict updated in place with parse error counts
 
     Returns:
         (entities, relations) with provenance
@@ -467,13 +567,15 @@ def llm_extract_from_document(
     if client is None:
         client = LLMClient(mode="anthropic")
 
+    counts = error_counts if error_counts is not None else {}
+
     # Pass 1: Extract entities from each section
     all_entities: list[Entity] = []
     for section in doc.sections:
         if len(section.text.strip()) < 20:
             continue
         section_entities = _extract_entities_from_section(
-            client, section, doc.source_path, schema,
+            client, section, doc.source_path, schema, error_counts=counts,
         )
         all_entities.extend(section_entities)
 
@@ -486,7 +588,7 @@ def llm_extract_from_document(
         if len(section.text.strip()) < 20:
             continue
         section_relations = _extract_relations_from_section(
-            client, section, doc.source_path, entities, schema,
+            client, section, doc.source_path, entities, schema, error_counts=counts,
         )
         all_relations.extend(section_relations)
 
@@ -628,9 +730,10 @@ def _schema_free_extract_entities(
     client: LLMClient,
     section: Section,
     doc_name: str,
+    error_counts: dict[str, int] | None = None,
 ) -> list[Entity]:
     entities = []
-    for chunk in _chunk_text(section.text):
+    for chunk_idx, chunk in enumerate(_chunk_text(section.text)):
         prompt = SCHEMA_FREE_ENTITY_PROMPT.format(
             document_name=doc_name,
             section_heading=section.heading,
@@ -641,15 +744,35 @@ def _schema_free_extract_entities(
                 {"role": "system", "content": SCHEMA_FREE_ENTITY_SYSTEM},
                 {"role": "user", "content": prompt},
             ])
-        except Exception:
+        except (ValueError, json.JSONDecodeError) as exc:
+            logger.warning(
+                "Schema-free entity extraction JSON parse failed for %s [%s] chunk %d: %s",
+                doc_name, section.heading, chunk_idx, exc,
+            )
+            if error_counts is not None:
+                error_counts["entity_parse_errors"] = error_counts.get("entity_parse_errors", 0) + 1
+            continue
+
+        if not isinstance(result, dict):
+            logger.warning(
+                "Schema-free entity extraction returned non-object JSON (%s) for %s [%s] chunk %d",
+                type(result).__name__, doc_name, section.heading, chunk_idx,
+            )
+            if error_counts is not None:
+                error_counts["entity_parse_errors"] = error_counts.get("entity_parse_errors", 0) + 1
             continue
 
         for edata in result.get("entities", []):
-            name = edata.get("name", "").strip()
-            etype = _normalize_type(edata.get("type", "concept"))
+            if not isinstance(edata, dict):
+                continue
+            name = (edata.get("name") or "").strip() if isinstance(edata.get("name"), str) else ""
+            raw_type = edata.get("type", "concept")
+            etype = _normalize_type(raw_type if isinstance(raw_type, str) else "concept")
             if not name or not etype:
                 continue
             raw_passage = edata.get("passage", "")
+            if not isinstance(raw_passage, str):
+                raw_passage = ""
             passage = raw_passage[:300]
             prov = Provenance(
                 document=doc_name,
@@ -658,15 +781,16 @@ def _schema_free_extract_entities(
                 passage=passage,
             )
             doc_anchors: list[DocAnchor] = []
-            cs, ce, ln = _locate_passage(section, raw_passage)
+            cs, ce, ln = _locate_passage(section, passage)
             if cs >= 0:
+                anchor_passage = passage[: ce - cs]
                 doc_anchors.append(DocAnchor(
                     document=doc_name,
                     char_start=cs,
                     char_end=ce,
                     line=ln,
                     section=section.heading,
-                    passage=passage,
+                    passage=anchor_passage,
                 ))
             entities.append(Entity(
                 name=name,
@@ -684,12 +808,13 @@ def _schema_free_extract_relations(
     section: Section,
     doc_name: str,
     entities: list[Entity],
+    error_counts: dict[str, int] | None = None,
 ) -> list[Relation]:
     if not entities:
         return []
-    entity_names = {e.name for e in entities}
+    entity_lookup = {e.name.lower(): e.name for e in entities}
     relations = []
-    for chunk in _chunk_text(section.text):
+    for chunk_idx, chunk in enumerate(_chunk_text(section.text)):
         prompt = SCHEMA_FREE_RELATION_PROMPT.format(
             entity_list=_format_entity_list(entities),
             document_name=doc_name,
@@ -701,20 +826,43 @@ def _schema_free_extract_relations(
                 {"role": "system", "content": SCHEMA_FREE_RELATION_SYSTEM},
                 {"role": "user", "content": prompt},
             ])
-        except Exception:
+        except (ValueError, json.JSONDecodeError) as exc:
+            logger.warning(
+                "Schema-free relation extraction JSON parse failed for %s [%s] chunk %d: %s",
+                doc_name, section.heading, chunk_idx, exc,
+            )
+            if error_counts is not None:
+                error_counts["relation_parse_errors"] = error_counts.get("relation_parse_errors", 0) + 1
+            continue
+
+        if not isinstance(result, dict):
+            logger.warning(
+                "Schema-free relation extraction returned non-object JSON (%s) for %s [%s] chunk %d",
+                type(result).__name__, doc_name, section.heading, chunk_idx,
+            )
+            if error_counts is not None:
+                error_counts["relation_parse_errors"] = error_counts.get("relation_parse_errors", 0) + 1
             continue
 
         for rdata in result.get("relations", []):
-            source = rdata.get("source", "").strip()
-            target = rdata.get("target", "").strip()
-            rtype = _normalize_type(rdata.get("type", "relates_to"))
-            if source not in entity_names or target not in entity_names or source == target:
+            if not isinstance(rdata, dict):
                 continue
+            raw_source = rdata.get("source")
+            raw_target = rdata.get("target")
+            if not isinstance(raw_source, str) or not isinstance(raw_target, str):
+                continue
+            source = entity_lookup.get(raw_source.strip().lower())
+            target = entity_lookup.get(raw_target.strip().lower())
+            raw_type = rdata.get("type", "relates_to")
+            rtype = _normalize_type(raw_type if isinstance(raw_type, str) else "relates_to")
+            if not source or not target or source == target:
+                continue
+            raw_passage = rdata.get("passage", "")
             prov = Provenance(
                 document=doc_name,
                 section=section.heading,
                 page=section.page,
-                passage=rdata.get("passage", "")[:300],
+                passage=(raw_passage if isinstance(raw_passage, str) else "")[:300],
             )
             relations.append(Relation(
                 source=source,
@@ -726,7 +874,7 @@ def _schema_free_extract_relations(
                 lag=_coerce_lag(rdata.get("lag")),
                 form=_coerce_form(rdata.get("form")),
                 edge_class=_coerce_edge_class(rdata.get("edge_class")),
-                conditional_on=_coerce_conditional_on(rdata.get("conditional_on"), entity_names),
+                conditional_on=_coerce_conditional_on(rdata.get("conditional_on"), entity_lookup),
                 confidence=float(rdata.get("confidence", 1.0)),
             ))
     return relations
@@ -861,6 +1009,8 @@ def apply_type_consolidation(
 def schema_free_extract_from_document(
     doc: ParsedDocument,
     client: LLMClient,
+    *,
+    error_counts: dict[str, int] | None = None,
 ) -> tuple[list[Entity], list[Relation]]:
     """Passes 1+2: open extraction without schema constraints.
 
@@ -868,12 +1018,14 @@ def schema_free_extract_from_document(
     full corpus afterwards, then apply_type_consolidation() before building
     the graph.
     """
+    counts = error_counts if error_counts is not None else {}
+
     all_entities: list[Entity] = []
     for section in doc.sections:
         if len(section.text.strip()) < 20:
             continue
         all_entities.extend(
-            _schema_free_extract_entities(client, section, doc.source_path)
+            _schema_free_extract_entities(client, section, doc.source_path, error_counts=counts)
         )
 
     entities = _dedup_entities(all_entities)
@@ -883,7 +1035,9 @@ def schema_free_extract_from_document(
         if len(section.text.strip()) < 20:
             continue
         all_relations.extend(
-            _schema_free_extract_relations(client, section, doc.source_path, entities)
+            _schema_free_extract_relations(
+                client, section, doc.source_path, entities, error_counts=counts,
+            )
         )
 
     return entities, all_relations

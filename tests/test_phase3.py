@@ -141,6 +141,10 @@ class TestDashboardImport:
 
     def test_graph_to_agraph_conversion(self):
         """Test that our graph data can be converted to agraph format."""
+        streamlit_agraph = pytest.importorskip("streamlit_agraph")
+        Node = streamlit_agraph.Node
+        Edge = streamlit_agraph.Edge
+
         from ontograph.models import Entity, Relation
         from ontograph.graph import OntologyGraph
 
@@ -150,7 +154,6 @@ class TestDashboardImport:
         g.add_relation(Relation(source="Firm", target="Bank", relation_type="feeds_into"))
 
         # Simulate what the dashboard does
-        from streamlit_agraph import Node, Edge
         nodes = []
         for name, entity in g._entities.items():
             nodes.append(Node(id=name, label=name, size=25, color="#4CAF50"))

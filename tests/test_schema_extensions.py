@@ -470,3 +470,59 @@ class TestSupplyChainAndIdentifyingRestriction:
         assert "identification_strategy" in impl.range
         ident = s.relation_types["identifies"]
         assert "constraint" not in ident.domain
+
+
+class TestSchemaIntegrityAndResolution:
+    def test_validate_relation_checks_entity_types_even_with_open_domain_range(self):
+        from ontograph.schema import load_schema
+
+        s = load_schema("economics")
+        assert s.validate_relation("agent", "causes", "state_variable")
+        assert not s.validate_relation("nonexistent_type", "causes", "state_variable")
+        assert not s.validate_relation("agent", "causes", "nonexistent_type")
+
+    def test_relative_extends_resolves_against_parent_dir(self, tmp_path):
+        from ontograph.schema import load_schema
+
+        sub = tmp_path / "nested"
+        sub.mkdir()
+        (sub / "base_local.yaml").write_text(
+            yaml.safe_dump({"name": "base_local", "entity_types": {"alpha": {"description": "a"}}}),
+            encoding="utf-8",
+        )
+        child = sub / "child_local.yaml"
+        child.write_text(
+            yaml.safe_dump({
+                "name": "child_local",
+                "extends": "base_local.yaml",
+                "entity_types": {"beta": {"description": "b"}},
+            }),
+            encoding="utf-8",
+        )
+        s = load_schema(str(child))
+        assert {"alpha", "beta"} <= set(s.entity_types)
+
+    def test_directory_path_rejected_by_load_schema(self, tmp_path):
+        from ontograph.schema import load_schema
+
+        with pytest.raises(FileNotFoundError):
+            load_schema(str(tmp_path))
+
+    def test_builtin_schemas_have_valid_declarations(self):
+        from typing import get_args
+        from ontograph.models import EdgeClass
+        from ontograph.schema import load_schema
+
+        valid_edge_classes = set(get_args(EdgeClass))
+        for name in ("base", "economics", "dabs"):
+            s = load_schema(name)
+            etypes = set(s.entity_types)
+            for rname, rdef in s.relation_types.items():
+                assert set(rdef.domain) <= etypes, f"{name}.{rname}.domain invalid: {rdef.domain}"
+                assert set(rdef.range) <= etypes, f"{name}.{rname}.range invalid: {rdef.range}"
+                assert rdef.default_edge_class in valid_edge_classes, (
+                    f"{name}.{rname}.default_edge_class invalid: {rdef.default_edge_class}"
+                )
+            for key in ("require_grounding_for", "allow_abstract"):
+                vals = s.validation.get(key) or []
+                assert set(vals) <= etypes, f"{name}.validation.{key} invalid: {vals}"

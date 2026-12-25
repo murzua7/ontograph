@@ -66,6 +66,23 @@ PALETTE = [
 ]
 
 
+def safe_json_for_script(payload: object) -> str:
+    """Serialize payload (or sanitize a JSON string) for safe embedding in <script>.
+
+    Escapes HTML- and JS-line-terminator hazards (`<`, `>`, `&`, U+2028, U+2029)
+    into standard JSON unicode escapes so embedded payloads can never break out
+    of `<script>` tags while remaining 100% valid JSON.
+    """
+    raw = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
+    return (
+        raw.replace("<", "\\u003c")
+           .replace(">", "\\u003e")
+           .replace("&", "\\u0026")
+           .replace("\u2028", "\\u2028")
+           .replace("\u2029", "\\u2029")
+    )
+
+
 def _rel_key(r: dict) -> tuple[str, str, str]:
     return (r.get("source", ""), r.get("target", ""), r.get("relation_type", ""))
 
@@ -324,18 +341,16 @@ def build_3d_html(
                 "diff_status": status,
             })
 
-    cycles = _enumerate_cycles(relations)
+    cycles = [] if cluster_info is not None else _enumerate_cycles(relations)
 
     # `src_entities` and `src_relations` carry the untransformed KG so that
     # the JS export code (#42) can re-emit a canonical ontograph JSON for
     # the currently-visible subgraph — lossless wrt. the viewer inputs.
-    data_json = json.dumps(
-        {
-            "nodes": nodes, "links": links, "cycles": cycles,
-            "src_entities": entities, "src_relations": relations,
-        },
-        ensure_ascii=False,
-    )
+    data_json = safe_json_for_script({
+        "nodes": nodes, "links": links, "cycles": cycles,
+        "clustered": cluster_info is not None,
+        "src_entities": entities, "src_relations": relations,
+    })
 
     # Legend rows double as filter toggles. Each row is a checkbox whose
     # real value (possibly containing non-id-safe chars) is carried on a
@@ -347,10 +362,12 @@ def build_3d_html(
     type_counts = Counter(n["type"] for n in nodes)
     signed = sum(v for k, v in sign_counts.items() if k != "unknown")
     title = kg_path.stem
+    title_js = safe_json_for_script(title)
 
     def _esc(s: str) -> str:
         return _html.escape(str(s), quote=True)
 
+    legend_type_color = {"cluster": "#9b8cff"} if cluster_info is not None else type_color
     type_legend = "".join(
         f'<div class="row"><label class="tgRow">'
         f'<input type="checkbox" class="tgType" data-val="{_esc(t)}" checked>'
@@ -358,7 +375,7 @@ def build_3d_html(
         f'<span class="lbl">{_esc(t)}</span>'
         f'<span class="ct">{type_counts.get(t, 0)}</span>'
         f'</label></div>'
-        for t, c in type_color.items()
+        for t, c in legend_type_color.items()
     )
     sign_order = [("+", "+ (pos)"), ("-", "- (neg)"), ("±", "± (mixed)"),
                   ("0", "0 (zero)"), ("unknown", "unknown")]
@@ -429,7 +446,7 @@ def build_3d_html(
     html = f"""<!doctype html>
 <html><head>
 <meta charset="utf-8">
-<title>{title} — 3D KG</title>
+<title>{_esc(title)} — 3D KG</title>
 <style>
   html,body {{ margin:0; padding:0; background:#0b0d10; color:#ddd;
                font-family: -apple-system, system-ui, sans-serif; overflow:hidden; }}
@@ -704,7 +721,7 @@ def build_3d_html(
 </div>
 
 <div id="header" class="panel">
-  <h3>{title}</h3>
+  <h3>{_esc(title)}</h3>
   <div>{header_counts_line}</div>
   <div><span class="stat">{signed}</span> signed
        ({sign_counts.get('+',0)}+ · {sign_counts.get('-',0)}- · {sign_counts.get('±',0)}± · {sign_counts.get('0',0)}·0)</div>
@@ -777,6 +794,7 @@ def build_3d_html(
 
 <script>
 const DATA = {data_json};
+const TITLE_PREFIX = {title_js};
 
 function go() {{
   if (typeof ForceGraph3D === 'undefined') {{
@@ -840,7 +858,7 @@ function isLinkHighlighted(l) {{
 const Graph = ForceGraph3D()(document.getElementById('graph'))
   .graphData(DATA)
   .backgroundColor('#0b0d10')
-  .nodeLabel(n => `<b>${{n.id}}</b><br><span style='color:#7fc5ff'>${{n.type}}</span><br>${{n.obs}}`)
+  .nodeLabel(n => `<b>${{escapeHtml(n.id)}}</b><br><span style='color:#7fc5ff'>${{escapeHtml(n.type)}}</span><br>${{escapeHtml(n.obs || '')}}`)
   .nodeColor(n => isHighlighted(n.id) ? n.color : 'rgba(60,60,60,0.15)')
   .nodeVal(n => (n.id === selectedId ? n.val * 4 : n.val))
   .nodeOpacity(0.95)
@@ -863,13 +881,13 @@ const Graph = ForceGraph3D()(document.getElementById('graph'))
   }})
   .linkDirectionalParticleSpeed(0.004)
   .linkDirectionalParticleWidth(1.6)
-  .linkLabel(l => `<div style='font-family:monospace'>${{l.source.id||l.source}}  <b>[${{l.rel}}]</b>  ${{l.target.id||l.target}}<br>sign=${{l.sign}}  lag=${{l.lag}}  form=${{l.form}}  class=${{l.ec}}</div>`)
+  .linkLabel(l => `<div style='font-family:monospace'>${{escapeHtml(l.source.id||l.source)}}  <b>[${{escapeHtml(l.rel)}}]</b>  ${{escapeHtml(l.target.id||l.target)}}<br>sign=${{escapeHtml(l.sign)}}  lag=${{escapeHtml(l.lag)}}  form=${{escapeHtml(l.form)}}  class=${{escapeHtml(l.ec)}}</div>`)
   .onNodeHover(n => {{
     if (!n) {{ elHover.style.display='none'; return; }}
     elHover.style.display='block';
     elHover.innerHTML =
-      `<b style='color:#fff'>${{n.id}}</b>  <span style='color:#7fc5ff'>${{n.type}}</span><br>` +
-      `<span style='color:#aaa'>${{n.obs || ''}}</span>`;
+      `<b style='color:#fff'>${{escapeHtml(n.id)}}</b>  <span style='color:#7fc5ff'>${{escapeHtml(n.type)}}</span><br>` +
+      `<span style='color:#aaa'>${{escapeHtml(n.obs || '')}}</span>`;
   }})
   .onNodeClick(n => selectNode(n.id))
   .onLinkClick(l => selectEdge(l));
@@ -914,7 +932,7 @@ function renderSelectedPanel() {{
   const n = nodeById[selectedId];
   document.getElementById('selName').innerHTML =
     `<span style='color:#fff'>${{escapeHtml(n.id)}}</span>  ` +
-    `<span style='color:#7fc5ff;font-weight:normal'>${{n.type}}</span>`;
+    `<span style='color:#7fc5ff;font-weight:normal'>${{escapeHtml(n.type)}}</span>`;
   const descDiv = document.getElementById('selDesc');
   const descRows = [];
   if (n.aliases && n.aliases.length) {{
@@ -947,12 +965,12 @@ function renderSelectedPanel() {{
   rows.push(`<div style='color:#888;margin:6px 0 2px 0;'>outgoing (${{outgoing.length}})</div>`);
   outgoing.slice(0, 40).forEach(l => {{
     const other = (l.target.id || l.target);
-    rows.push(`<div class='nb'><span style='color:${{l.color}}'>${{l.sign}}</span> <span class='arr'>→</span> <a href='#' data-id='${{encodeURIComponent(other)}}'>${{escapeHtml(other)}}</a> <span style='color:#666'>[${{l.rel}}]</span></div>`);
+    rows.push(`<div class='nb'><span style='color:${{escapeHtml(l.color)}}'>${{escapeHtml(l.sign)}}</span> <span class='arr'>→</span> <a href='#' data-id='${{encodeURIComponent(other)}}'>${{escapeHtml(other)}}</a> <span style='color:#666'>[${{escapeHtml(l.rel)}}]</span></div>`);
   }});
   rows.push(`<div style='color:#888;margin:6px 0 2px 0;'>incoming (${{incoming.length}})</div>`);
   incoming.slice(0, 40).forEach(l => {{
     const other = (l.source.id || l.source);
-    rows.push(`<div class='nb'><a href='#' data-id='${{encodeURIComponent(other)}}'>${{escapeHtml(other)}}</a> <span class='arr'>→</span> <span style='color:${{l.color}}'>${{l.sign}}</span> <span style='color:#666'>[${{l.rel}}]</span></div>`);
+    rows.push(`<div class='nb'><a href='#' data-id='${{encodeURIComponent(other)}}'>${{escapeHtml(other)}}</a> <span class='arr'>→</span> <span style='color:${{escapeHtml(l.color)}}'>${{escapeHtml(l.sign)}}</span> <span style='color:#666'>[${{escapeHtml(l.rel)}}]</span></div>`);
   }});
   nbDiv.innerHTML = rows.join('');
   nbDiv.querySelectorAll('a[data-id]').forEach(a => {{
@@ -1047,13 +1065,15 @@ function bfsPath(srcId, tgtId) {{
 function computeSignProduct(signs) {{
   let current = '+';
   let ambiguous = false;
+  let hasZero = false;
   for (const s of signs) {{
-    if (s === 'unknown' || !s) return 'unknown';
-    if (s === '0') return '0';
-    if (s === '±') ambiguous = true;  // product carries but becomes ambiguous
+    if (s !== '+' && s !== '-' && s !== '0' && s !== '±') return 'unknown';
+    if (s === '0') hasZero = true;
+    else if (s === '±') ambiguous = true;  // product carries but becomes ambiguous
     else if (s === '-') current = (current === '+') ? '-' : '+';
     // '+' leaves current unchanged
   }}
+  if (hasZero) return '0';
   return ambiguous ? '±' : current;
 }}
 
@@ -1165,6 +1185,11 @@ const cycleBoxEl = document.getElementById('cycleBox');
 const cycleCountEl = document.getElementById('cycleCount');
 
 function renderCycleList() {{
+  if (DATA.clustered) {{
+    cycleCountEl.textContent = '(n/a)';
+    cycleBoxEl.innerHTML = `<div class="empty">disabled in clustered mode</div>`;
+    return;
+  }}
   const cs = DATA.cycles || [];
   cycleCountEl.textContent = `(${{cs.length}})`;
   if (!cs.length) {{
@@ -1182,7 +1207,7 @@ function renderCycleList() {{
                      '#c9a0ff';
     const chain = c.nodes.concat([c.nodes[0]]).join(' → ');
     return `<div class="cyc" data-idx="${{i}}" title="${{escapeHtml(chain)}}">` +
-      `<span class="lag ${{lagTag}}" title="${{c.lag}}">${{lagTag}}</span>` +
+      `<span class="lag ${{lagTag}}" title="${{escapeHtml(c.lag)}}">${{lagTag}}</span>` +
       `<span class="prod" style="color:${{prodColor}}">${{escapeHtml(prod)}}</span>` +
       `<span class="chain">${{escapeHtml(chain)}}</span>` +
     `</div>`;
@@ -1197,6 +1222,7 @@ function renderCycleList() {{
 }}
 
 function selectCycle(idx) {{
+  if (DATA.clustered) return;
   const cs = DATA.cycles || [];
   if (!cs[idx]) return;
   // Mutually exclusive with path-highlight.
@@ -1426,6 +1452,18 @@ function downloadBlob(name, mime, body) {{
 }}
 function visibleSlice() {{
   const {{ nodes, links }} = Graph.graphData();
+  if (ORIG.clustered) {{
+    const memberIds = new Set();
+    nodes.forEach(n => {{ (n.members || []).forEach(m => memberIds.add(m)); }});
+    const ents = {{}};
+    for (const [k, v] of Object.entries(ORIG.src_entities || {{}})) {{
+      if (memberIds.has(k)) ents[k] = v;
+    }}
+    const rels = (ORIG.src_relations || []).filter(
+      r => memberIds.has(r.source) && memberIds.has(r.target)
+    );
+    return {{ entities: ents, relations: rels, n_nodes: nodes.length, n_edges: links.length }};
+  }}
   const nodeIds = new Set(nodes.map(n => n.id));
   // Filter src_entities by visible node ids, preserving the dict shape.
   const ents = {{}};
@@ -1448,7 +1486,7 @@ function exportJSON() {{
   const slice = visibleSlice();
   const out = {{ entities: slice.entities, relations: slice.relations }};
   const stamp = new Date().toISOString().slice(0,19).replace(/[:T]/g, '-');
-  downloadBlob(`{title}-subgraph-${{stamp}}.json`,
+  downloadBlob(`${{TITLE_PREFIX}}-subgraph-${{stamp}}.json`,
                'application/json',
                JSON.stringify(out, null, 2));
 }}
@@ -1465,7 +1503,7 @@ function exportCSV() {{
     r.edge_class || 'unknown', r.relation_type || ''
   ].map(esc).join(',')).join('\\n');
   const stamp = new Date().toISOString().slice(0,19).replace(/[:T]/g, '-');
-  downloadBlob(`{title}-edges-${{stamp}}.csv`, 'text/csv', head + rows + '\\n');
+  downloadBlob(`${{TITLE_PREFIX}}-edges-${{stamp}}.csv`, 'text/csv', head + rows + '\\n');
 }}
 document.getElementById('btnExportJSON').addEventListener('click', exportJSON);
 document.getElementById('btnExportCSV').addEventListener('click', exportCSV);

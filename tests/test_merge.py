@@ -217,3 +217,77 @@ class TestReportSerialisation:
         assert "llm_only_relations" in payload
         assert "ast_only_relations" in payload
         assert "sign_conflicts" in payload
+
+
+# ── 7. Regression tests for grounding, Pass-2 collision & sign resolution ──
+
+class TestMergeRegressions:
+    def test_merge_entity_pair_unions_doc_anchors_and_metadata(self):
+        from ontograph.merge import merge_extractions
+        from ontograph.models import CodeAnchor, DocAnchor, Entity
+
+        llm = [Entity(
+            name="alpha", entity_type="mechanism",
+            doc_anchors=[DocAnchor(document="p.md", char_start=0, char_end=10, line=1)],
+            metadata={"llm_key": "yes", "shared": "llm"},
+        )]
+        ast = [Entity(
+            name="alpha", entity_type="mechanism",
+            code_anchors=[CodeAnchor(repo="r", path="p.py", line=5, symbol="alpha")],
+            doc_anchors=[
+                DocAnchor(document="p.md", char_start=0, char_end=10, line=1),
+                DocAnchor(document="q.md", char_start=5, char_end=12, line=2),
+            ],
+            metadata={"ast_key": "yes", "shared": "ast"},
+        )]
+        kg, report = merge_extractions(llm, [], ast, [])
+        merged = report.agreement_entities[0]
+        assert len(merged.doc_anchors) == 2
+        assert merged.metadata == {"llm_key": "yes", "ast_key": "yes", "shared": "ast"}
+        assert len(kg.entities["alpha"].doc_anchors) == 2
+
+    def test_pass2_abstract_binding_has_no_self_loop_and_no_mutation(self):
+        from ontograph.merge import merge_extractions
+
+        llm = [_ent("tobin q", "theory", abstract=True, rationale="pure theory")]
+        ast = [_ent("tobin q", "mechanism", grounded=True)]
+        kg, report = merge_extractions(llm, [], ast, [])
+        # Both entities survive distinctly in the KG with no self-loop implements edge.
+        assert len(kg.entities) == 2
+        impls = [r for r in report.agreement_relations if r.relation_type == "implements"]
+        assert len(impls) == 1
+        assert impls[0].source != impls[0].target
+        assert impls[0].source in kg.entities
+        assert impls[0].target in kg.entities
+        # Input and report entities are not mutated by kg.add_entity.
+        assert llm[0].name == "tobin q"
+        assert llm[0].code_anchors == []
+        theory_ent = [e for e in report.agreement_entities if e.entity_type == "theory"][0]
+        assert theory_ent.code_anchors == []
+
+    def test_relation_agreement_prefers_concrete_ast_sign_and_unions_prov(self):
+        from ontograph.merge import merge_extractions
+        from ontograph.models import Provenance, Relation
+
+        llm_e = [_ent("a", "mechanism"), _ent("b", "state_variable")]
+        ast_e = [_ent("a", "mechanism", grounded=True),
+                 _ent("b", "state_variable", grounded=True)]
+        llm_r = [Relation(
+            source="a", target="b", relation_type="feeds_into",
+            sign="unknown", lag="unknown",
+            provenance=[Provenance(document="paper.md", passage="a feeds b")],
+            metadata={"from_llm": True},
+        )]
+        ast_r = [Relation(
+            source="a", target="b", relation_type="feeds_into",
+            sign="-", lag="within_step",
+            provenance=[Provenance(document="model.py", passage="b -= a")],
+            metadata={"from_ast": True},
+        )]
+        kg, report = merge_extractions(llm_e, llm_r, ast_e, ast_r)
+        assert len(report.agreement_relations) == 1
+        rel = report.agreement_relations[0]
+        assert rel.sign == "-"
+        assert rel.lag == "within_step"
+        assert len(rel.provenance) == 2
+        assert rel.metadata == {"from_llm": True, "from_ast": True}

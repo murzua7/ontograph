@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ontograph"
-version = "0.1.0"
+version = "0.2.0"
 description = "Extract ontological knowledge graphs from academic papers and documents"
 requires-python = ">=3.10"
 license = {text = "MIT"}
@@ -14,26 +14,37 @@ dependencies = [
     "beautifulsoup4>=4.12",
     "lxml>=5.0",
     "rich>=13.0",
-    "streamlit>=1.55.0",
-    "streamlit-agraph>=0.0.45",
-    "plotly>=6.6.0",
-    "anthropic>=0.88.0",
 ]
 
 [project.optional-dependencies]
 pdf = ["pdfplumber>=0.10"]
-dashboard = ["streamlit>=1.28", "streamlit-agraph>=0.0.45", "plotly>=5.18"]
-llm = ["openai>=1.0"]
+dashboard = [
+    "streamlit>=1.35",
+    "streamlit-agraph>=0.0.45",
+    "plotly>=5.18",
+    "pandas>=2.0",
+]
+llm = [
+    "anthropic>=0.40",
+    "openai>=1.0",
+]
 dev = ["pytest>=8.0"]
 all = ["ontograph[pdf,dashboard,llm,dev]"]
 
 [project.scripts]
 ontograph = "ontograph.cli:main"
 
+[tool.hatch.build.targets.wheel]
+packages = ["ontograph"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"schemas" = "schemas"
+"vocab" = "vocab"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
 [dependency-groups]
 dev = [
-    "pytest>=9.0.2",
+    "pytest>=8.0",
 ]

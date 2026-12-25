@@ -218,7 +218,9 @@ class CausalGraph:
             mechanisms = []
             for mdata in cdata.get("mechanisms", []):
                 conditions = [
-                    CausalCondition(**cond)
+                    CausalCondition(
+                        **{k: v for k, v in cond.items() if k in CausalCondition.__dataclass_fields__}
+                    )
                     for cond in mdata.pop("conditions", [])
                 ]
                 # Handle elasticity_range: list -> tuple
@@ -235,7 +237,9 @@ class CausalGraph:
             # Reconstruct provenance objects
             from ontograph.models import Provenance
             sources = [
-                Provenance(**s) if isinstance(s, dict) else s
+                Provenance(
+                    **{k: v for k, v in s.items() if k in Provenance.__dataclass_fields__}
+                ) if isinstance(s, dict) else s
                 for s in cdata.get("sources", [])
             ]
 

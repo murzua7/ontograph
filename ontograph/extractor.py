@@ -26,29 +26,35 @@ ENTITY_PATTERNS = [
      lambda m: (m.group(1).strip(), "concept")),
 ]
 
-# Patterns for relation detection
+# Patterns for relation detection: (regex, relation_type, reverse_direction).
+# When reverse_direction is True (passive/inverse forms like "X is constrained
+# by Y" or "X depends on Y"), group(2) is the causal source and group(1) is the
+# target.
 RELATION_PATTERNS = [
     # "X causes/affects/leads to Y"
-    (r"(\w[\w\s]{1,30}?)\s+(?:causes?|affects?|leads?\s+to|results?\s+in)\s+(\w[\w\s]{1,30}?)(?:\.|,|;|\s+and\s+|\s+which)",
-     "causes"),
+    (r"(\w[\w\s]{1,30}?)\s+(?:causes?|affects?|leads?\s+to|results?\s+in)\s+(\w[\w\s]{1,30}?)(?:\.|,|;|\s+and\s+|\s+which|$)",
+     "causes", False),
     # "X feeds into Y"
-    (r"(\w[\w\s]{1,30}?)\s+feeds?\s+into\s+(\w[\w\s]{1,30}?)(?:\.|,|;)",
-     "feeds_into"),
-    # "X is constrained by Y" / "X constrains Y"
-    (r"(\w[\w\s]{1,30}?)\s+(?:is\s+)?constrained\s+by\s+(\w[\w\s]{1,30}?)(?:\.|,|;)",
-     "constrains"),
-    # "X depends on Y"
-    (r"(\w[\w\s]{1,30}?)\s+depends?\s+on\s+(\w[\w\s]{1,30}?)(?:\.|,|;)",
-     "feeds_into"),
+    (r"(\w[\w\s]{1,30}?)\s+feeds?\s+into\s+(\w[\w\s]{1,30}?)(?:\.|,|;|$)",
+     "feeds_into", False),
+    # "X constrains Y" (active -> X constrains Y)
+    (r"(\w[\w\s]{1,30}?)\s+constrains?\s+(\w[\w\s]{1,30}?)(?:\.|,|;|$)",
+     "constrains", False),
+    # "X is constrained by Y" (passive -> Y constrains X)
+    (r"(\w[\w\s]{1,30}?)\s+(?:(?:is|are)\s+)?constrained\s+by\s+(\w[\w\s]{1,30}?)(?:\.|,|;|$)",
+     "constrains", True),
+    # "X depends on Y" (inverse -> Y feeds_into X)
+    (r"(\w[\w\s]{1,30}?)\s+depends?\s+on\s+(\w[\w\s]{1,30}?)(?:\.|,|;|$)",
+     "feeds_into", True),
     # "X propagates to Y"
-    (r"(\w[\w\s]{1,30}?)\s+propagates?\s+(?:to|through|via)\s+(\w[\w\s]{1,30}?)(?:\.|,|;)",
-     "propagates_losses_to"),
+    (r"(\w[\w\s]{1,30}?)\s+propagates?\s+(?:to|through|via)\s+(\w[\w\s]{1,30}?)(?:\.|,|;|$)",
+     "propagates_losses_to", False),
     # "X amplifies Y"
-    (r"(\w[\w\s]{1,30}?)\s+amplif(?:y|ies)\s+(\w[\w\s]{1,30}?)(?:\.|,|;)",
-     "amplifies"),
+    (r"(\w[\w\s]{1,30}?)\s+amplif(?:y|ies)\s+(\w[\w\s]{1,30}?)(?:\.|,|;|$)",
+     "amplifies", False),
     # "X triggers Y"
-    (r"(\w[\w\s]{1,30}?)\s+triggers?\s+(\w[\w\s]{1,30}?)(?:\.|,|;)",
-     "triggers"),
+    (r"(\w[\w\s]{1,30}?)\s+triggers?\s+(\w[\w\s]{1,30}?)(?:\.|,|;|$)",
+     "triggers", False),
 ]
 
 
@@ -137,18 +143,31 @@ def extract_relations(
     schema: OntologySchema,
 ) -> list[Relation]:
     """Extract relations between known entities using regex patterns."""
+    if not schema.relation_types:
+        return []
+
     entity_names = {e.name.lower(): e.name for e in entities}
     relations = []
 
     for section in doc.sections:
         text = section.text
-        for pattern, rel_type in RELATION_PATTERNS:
+        for entry in RELATION_PATTERNS:
+            if len(entry) == 3:
+                pattern, rel_type, reverse = entry
+            else:
+                pattern, rel_type = entry
+                reverse = False
+
             if rel_type not in schema.relation_types:
-                rel_type = "relates_to" if "relates_to" in schema.relation_types else schema.relation_type_names[0]
+                if "relates_to" in schema.relation_types:
+                    rel_type = "relates_to"
+                else:
+                    rel_type = schema.relation_type_names[0]
 
             for match in re.finditer(pattern, text, re.IGNORECASE):
-                source_raw = _clean_name(match.group(1))
-                target_raw = _clean_name(match.group(2))
+                first_raw = _clean_name(match.group(1))
+                second_raw = _clean_name(match.group(2))
+                source_raw, target_raw = (second_raw, first_raw) if reverse else (first_raw, second_raw)
 
                 # Match to known entities (case-insensitive)
                 source = entity_names.get(source_raw.lower())

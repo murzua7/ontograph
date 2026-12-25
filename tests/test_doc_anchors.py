@@ -164,6 +164,108 @@ class TestMarkdownParserLineTracking:
         cs, ce, ln = _locate_passage(doc.sections[0], "not present in text")
         assert cs == -1 and ce == -1 and ln is None
 
+    def test_fenced_code_comments_do_not_split_sections(self, tmp_path: Path):
+        md = (
+            "# Model\n\n"
+            "Intro paragraph.\n\n"
+            "```python\n"
+            "# Not a heading inside backtick fence\n"
+            "x = 1\n"
+            "```\n\n"
+            "~~~bash\n"
+            "## Not a heading inside tilde fence\n"
+            "echo ok\n"
+            "~~~\n\n"
+            "## Real Section\n\n"
+            "After code blocks.\n"
+        )
+        p = tmp_path / "code.md"
+        p.write_text(md, encoding="utf-8")
+        doc = parse_document(p)
+        assert [s.heading for s in doc.sections] == ["Model", "Real Section"]
+        assert "# Not a heading inside backtick fence" in doc.sections[0].text
+        assert "## Not a heading inside tilde fence" in doc.sections[0].text
+        for sec in doc.sections:
+            assert doc.full_text[sec.char_offset:].startswith(sec.text)
+
+    def test_yaml_frontmatter_stripped_without_corrupting_char_offsets(self, tmp_path: Path):
+        from ontograph.llm_extractor import _locate_passage
+        from ontograph.quality import compute_quality_report
+        from ontograph.schema import load_schema
+
+        md = (
+            "---\n"
+            "title: Monetary Transmission\n"
+            "tags: [macro, rates]\n"
+            "---\n\n"
+            "# Policy\n\n"
+            "The central bank anchors inflation expectations.\n"
+        )
+        p = tmp_path / "fm.md"
+        p.write_text(md, encoding="utf-8")
+        doc = parse_document(p)
+        assert [s.heading for s in doc.sections] == ["Policy"]
+        assert "tags:" not in doc.sections[0].text
+        assert doc.metadata["frontmatter"]["title"] == "Monetary Transmission"
+
+        passage = "The central bank anchors inflation expectations."
+        cs, ce, ln = _locate_passage(doc.sections[0], passage)
+        assert doc.full_text[cs:ce] == passage
+        assert ln == 8
+
+        kg = KnowledgeGraph()
+        kg.add_entity(Entity(
+            name="Central Bank",
+            entity_type="concept",
+            doc_anchors=[DocAnchor(
+                document=p.name, char_start=cs, char_end=ce, line=ln, passage=passage,
+            )],
+        ))
+        rep = compute_quality_report(
+            kg, load_schema("base"), resolve_anchors=True, doc_roots=[str(tmp_path)],
+        )
+        assert rep.resolution["unresolvable"] == []
+        assert rep.resolution["drifted"] == []
+
+    def test_long_passage_and_80char_fallback_never_report_false_drift(self, tmp_path: Path):
+        import json
+        from ontograph.llm_client import LLMClient
+        from ontograph.llm_extractor import llm_extract_from_document
+        from ontograph.quality import compute_quality_report
+        from ontograph.schema import load_schema
+
+        long_sentence = "The central bank adjusts the nominal policy rate in response to persistent inflation gaps " * 5
+        md = f"# Monetary Rule\n\n{long_sentence}\n"
+        p = tmp_path / "long.md"
+        p.write_text(md, encoding="utf-8")
+        doc = parse_document(p)
+        schema = load_schema("base")
+
+        # Entity 1: verbatim passage > 300 chars; Entity 2: first 80 chars match, tail paraphrased
+        paraphrased_tail = long_sentence[:90] + " WITH PARAPHRASED ENDING THAT IS NOT IN SOURCE."
+        client = LLMClient(mode="mock")
+        client.set_mock_responses([
+            json.dumps({"entities": [
+                {"name": "LongQuote", "type": "concept", "passage": long_sentence},
+                {"name": "HeadMatch", "type": "concept", "passage": paraphrased_tail},
+            ]}),
+            json.dumps({"relations": []}),
+        ])
+        entities, _ = llm_extract_from_document(doc, schema, client=client)
+        kg = KnowledgeGraph()
+        for e in entities:
+            kg.add_entity(e)
+            assert len(e.doc_anchors) == 1
+            a = e.doc_anchors[0]
+            assert a.char_end - a.char_start == len(a.passage)
+            assert doc.full_text[a.char_start:a.char_end] == a.passage
+
+        rep = compute_quality_report(
+            kg, schema, resolve_anchors=True, doc_roots=[str(tmp_path)],
+        )
+        assert rep.resolution["unresolvable"] == []
+        assert rep.resolution["drifted"] == []
+
 
 class TestGroundednessMetricRecognisesDocAnchors:
     """The quality gate should treat DocAnchor-grounded entities as grounded."""

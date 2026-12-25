@@ -33,13 +33,19 @@ class TestAnnihilators:
         assert sign_product(["0"]) == "0"
         assert sign_product(["-", "0"]) == "0"
 
-    def test_zero_beats_unknown(self):
-        """Once the product is zero, no later hop (even unknown) matters."""
-        assert sign_product(["+", "0", "unknown"]) == "0"
-
-    def test_unknown_poisons_if_before_zero(self):
-        """But an unknown encountered BEFORE the zero still poisons."""
+    def test_unknown_poisons_commutatively_with_zero(self):
+        """`unknown` poisons regardless of order relative to `0` (commutative)."""
+        assert sign_product(["0", "unknown"]) == "unknown"
+        assert sign_product(["unknown", "0"]) == "unknown"
+        assert sign_product(["+", "0", "unknown"]) == "unknown"
         assert sign_product(["+", "unknown", "0"]) == "unknown"
+
+    def test_sign_product_is_commutative(self):
+        """Every pair of signs commutes under sign_product."""
+        alphabet = ["+", "-", "0", "±", "unknown", "INVALID"]
+        for a in alphabet:
+            for b in alphabet:
+                assert sign_product([a, b]) == sign_product([b, a])
 
 
 class TestAmbiguous:

@@ -146,10 +146,14 @@ def _build_causal_claim(raw: dict, doc_name: str) -> CausalClaim:
                 description=cond_data.get("description", ""),
             ))
 
+    direction = raw.get("direction", "ambiguous")
+    if direction not in ("positive", "negative", "ambiguous", "state_dependent"):
+        direction = "ambiguous"
+
     mechanism = CausalMechanism(
         name=raw.get("mechanism_name", "unspecified"),
         description=raw.get("mechanism_description", ""),
-        direction=raw.get("direction", "ambiguous"),
+        direction=direction,
         time_lag_min=raw.get("time_lag_min"),
         time_lag_max=raw.get("time_lag_max"),
         conditions=conditions,
@@ -170,10 +174,6 @@ def _build_causal_claim(raw: dict, doc_name: str) -> CausalClaim:
     directness = raw.get("evidence_directness", "cited")
     if directness not in ("primary", "cited", "secondary_citation"):
         directness = "cited"
-
-    direction = raw.get("direction", "ambiguous")
-    if direction not in ("positive", "negative", "ambiguous", "state_dependent"):
-        direction = "ambiguous"
 
     claim = CausalClaim(
         id=make_claim_id(source, target, evidence_type, claim_text),

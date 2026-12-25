@@ -49,7 +49,7 @@ def parse_document(path: str | Path) -> ParsedDocument:
         text = path.read_text(encoding="utf-8", errors="replace")
         return ParsedDocument(
             title=path.stem,
-            sections=[Section(heading="Full Text", text=text)],
+            sections=[Section(heading="Full Text", text=text, char_offset=0, line=1)],
             full_text=text,
             source_path=str(path),
         )
